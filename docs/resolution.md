@@ -31,7 +31,8 @@ fallback = [fallback.availableAt, fallback.deadlineAt)   (deadline optional)
 ```
 
 A never-opened market cannot be resolved. A missed deadline leaves the market
-unresolved; nothing picks a winner or voids it automatically.
+unresolved until an admin voids it (see [Stranded markets](#stranded-markets));
+nothing picks a winner or voids it automatically.
 
 **Role checks use real signatures.** Corrections check roles through the
 `ProtocolRoles` interface against the operator's actual signature. A view that only
@@ -159,6 +160,38 @@ operator is a liveness dependency.
 A ruling or an expiry creates `FinalResolution` too, with a `dispute` record.
 `finalOutcome` gives the outcome to pay: the ruling's, or the proposal's when
 there was no dispute.
+
+## Stranded markets
+
+These match Solana's `void_stranded_prediction` and `void_stranded_multi_outcome`.
+
+**When:** nobody proposed a result 60 days after the latest of:
+- the earliest resolution time (or the close);
+- the close;
+- the fallback's start (binary markets).
+
+`strandedAt` and `multiStrandedAt` compute this time.
+
+**Who:** any active protocol admin who could rule on the market's dispute:
+- not its creator or fallback;
+- for factory markets, not an admin of the issuing factory. They present that
+  factory's roles.
+
+A resolver can't void a market by staying silent.
+
+**How** (`Binary_VoidStranded`, `Multi_VoidStranded`): the market is consumed
+and the result is Invalid. No funds move. Never-opened binary markets can't be
+voided.
+
+**Record:** the void creates the usual `FinalResolution` or `MultiFinal` with
+`voidedBy` set. Its `proposal` is an Invalid snapshot:
+- taken at the void time, by the voiding admin;
+- revision 0, with no review delay or dispute window;
+- fixed evidence: the summary "Voided: no result was proposed within 60 days of
+  the resolution time" and the market's rules document.
+
+Binding and redemption are unchanged. As for rulings, the admin's own positions
+aren't checked.
 
 ## Redemption
 

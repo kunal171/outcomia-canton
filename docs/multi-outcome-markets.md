@@ -15,6 +15,7 @@ state and no fallback resolver. Binary contracts are untouched.
 | Books | One bounded `MultiBook` per market (128 references shared by all outcomes), with per-outcome price-time priority, the fee pool and the club share |
 | Exits | Cancel, withdraw, merge and redeem never need membership or an open market |
 | Disputes | Holders dispute a proposed result within the factory window; see [resolution](resolution.md#multi-outcome-disputes) |
+| Stranded | With no proposal 60 days after the resolution time, an admin outside the factory voids the market as invalid; see [resolution](resolution.md#stranded-markets) |
 
 ## Templates
 
