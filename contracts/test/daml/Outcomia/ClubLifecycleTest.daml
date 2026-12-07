@@ -106,7 +106,7 @@ test_club_markets_stay_live_until_settled_and_block_closing = script do
   live <- liveOf f
   live === [1, 2]
   let close registry factory = exerciseCmd registry ClubRegistry_CloseClub with
-        owner = f.owner; club = f.created.club; factory
+        owner = f.owner; club = f.created.club; factory; extraArgs = C.registryContext
   (factory, _) <- clubFactory f
   CT.failsAs f f.owner do close rival.registry factory
   final <- voidBinary f ruler roles (fromInterfaceContractId first.market)

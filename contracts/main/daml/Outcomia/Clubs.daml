@@ -23,6 +23,11 @@
 -- Creator grants (docs/clubs.md, "Who can open a club"): creating a club or
 -- accepting club ownership needs a grant a protocol admin recorded in the
 -- registry for that wallet, as on Solana.
+--
+-- Security deposits (docs/clubs.md, "Security deposit"): once the operator
+-- sets a deposit rule, a club needs its type's minimum in its 'ClubDeposit'
+-- to create markets. The owner tops it up, withdraws above the minimum while
+-- no club market is live, and gets it all back on closing.
 module Outcomia.Clubs where
 
 import Canton.MarketFactory qualified as MF
@@ -32,10 +37,14 @@ import DA.Map qualified as Map
 import DA.Optional (fromOptional, isSome, optionalToList)
 import DA.Text qualified as T
 import DA.Time (addRelTime, days)
+import Splice.Api.Token.HoldingV2 qualified as H
+import Outcomia.ClubDeposits
+import Outcomia.Custody (AssetBalance)
 import Outcomia.Factory
 import Outcomia.Orders (FeeWithdrawalResult, OrderBook(..), OrderBook_WithdrawClubFees(..), maxClubShareBps)
 import Outcomia.MultiOrders (MultiBook(..), MultiBook_WithdrawClubFees(..), MultiFeeWithdrawal)
 import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Types (CollateralInstrument)
 import Splice.Api.Token.MetadataV1 (ExtraArgs)
 import Outcomia.Validation (boundedText)
 
@@ -79,23 +88,56 @@ data ClubRules = ClubRules with
     -- | Share of club-market taker fees owed to the club (0 to 5,000 bps);
     -- the operator applies it to each club market's order book.
     clubShareBps : Int
+    -- | The security deposit clubs need to create markets; none until set.
+    deposit : Optional ClubDepositRule
+  deriving (Eq, Show)
+
+-- | Security deposit minimums, in whole units of one deposit token. Once set,
+-- the token is fixed (Solana's `ClubDepositMintLocked`); the amounts can change.
+data ClubDepositRule = ClubDepositRule with
+    instrument : CollateralInstrument
+    privateMinimum : Decimal
+    publicMinimum : Decimal
+  deriving (Eq, Show)
+
+-- | A club's deposit escrow and the amount it holds.
+data ClubDepositState = ClubDepositState with
+    escrow : ContractId ClubDeposit
+    amount : Decimal
   deriving (Eq, Show)
 
 defaultClubRules : ClubRules
 defaultClubRules = ClubRules with
   publicMemberCap = maxMembers; privateMemberCap = maxMembers
-  maxOwnedClubs = 2; maxClubAdmins = 5; clubShareBps = 0
+  maxOwnedClubs = 2; maxClubAdmins = 5; clubShareBps = 0; deposit = None
 
 validRules : ClubRules -> Bool
 validRules r =
   inRange r.publicMemberCap maxMembers && inRange r.privateMemberCap maxMembers &&
   r.maxOwnedClubs >= 1 && r.maxOwnedClubs <= 1000 && inRange r.maxClubAdmins maxAdmins &&
-  r.clubShareBps >= 0 && r.clubShareBps <= maxClubShareBps
+  r.clubShareBps >= 0 && r.clubShareBps <= maxClubShareBps &&
+  (case r.deposit of
+    None -> True
+    Some d -> 0.0 < d.privateMinimum && d.privateMinimum <= d.publicMinimum &&
+      boundedText 128 d.instrument.id)
   where inRange v limit = v >= 1 && v <= limit
 
 memberCapFor : ClubRules -> ClubKind -> Int
 memberCapFor r PublicClub = r.publicMemberCap
 memberCapFor r PrivateClub = r.privateMemberCap
+
+-- | The deposit a club of this type needs to create markets.
+minimumFor : ClubDepositRule -> ClubKind -> Decimal
+minimumFor r PublicClub = r.publicMinimum
+minimumFor r PrivateClub = r.privateMinimum
+
+-- | Inputs: the current and the replacement deposit rule. True when the
+-- replacement keeps a rule that is set, in the same token.
+keepsDepositToken : Optional ClubDepositRule -> Optional ClubDepositRule -> Bool
+keepsDepositToken current replacement = case (current, replacement) of
+  (Some old, Some new) -> old.instrument == new.instrument
+  (Some _, None) -> False
+  (None, _) -> True
 
 -- | How a wallet qualified to open clubs (Solana's `ClubCreatorTrack`). The
 -- ledger only records it; the granting admin checks the track's rule first.
@@ -178,6 +220,7 @@ template ClubRegistry
     -- | Inputs: the owner, a club name and type. Result: the club and its own
     -- factory, which admits markets only through the club policy. The owner
     -- needs a creator grant and must own fewer clubs than the platform limit.
+    -- Under a deposit rule the club also gets an empty deposit escrow.
     choice ClubRegistry_CreateClub : ClubCreated
       with
         owner : Party
@@ -202,12 +245,17 @@ template ClubRegistry
         factory <- create OutcomiaMarketFactory with
           operator; vault; protocolName; ref = factoryRef; admins = [owner]
           policy = MF.ByPolicy clubRef; assets; nextNumber = 1; nextPolicyNumber = 1; live = []
+        deposit <- case rules.deposit of
+          None -> pure None
+          Some rule -> do
+            escrow <- emptyDeposit operator vault protocolName clubRef rule
+            pure (Some ClubDepositState with escrow; amount = 0.0)
         club <- create Club with
           operator; owner; name; admins = [owner]; members = [owner]; invitations = []
           pendingOwner = None; marketPolicy = AdminsOnly; ref = clubRef; factoryRef
           createdAt = now; kind; memberCap = memberCapFor rules kind
           adminCap = rules.maxClubAdmins; listing = None; requests = []
-          creatorTrack = grant.track
+          creatorTrack = grant.track; depositRule = rules.deposit; deposit
         pure ClubCreated with registry = next; club; factory
 
     -- | An active protocol admin lets a wallet create clubs and accept club
@@ -243,11 +291,16 @@ template ClubRegistry
     -- | The operator replaces the platform limits. They apply to clubs created
     -- afterwards; 'Club_ApplyRules' brings existing clubs in line. Lowering a
     -- limit never removes anyone.
+    -- Inputs: the replacement rules. Errors: rules outside the contract
+    -- limits, or removing the deposit rule or changing its token once set.
+    -- Result: the successor registry.
     choice ClubRegistry_SetRules : ContractId ClubRegistry
       with replacementRules : ClubRules
       controller operator
       do
         assertMsg "Club rules must be within the contract limits" (validRules replacementRules)
+        assertMsg "The club deposit token is fixed once set"
+          (keepsDepositToken rules.deposit replacementRules.deposit)
         create this with rules = replacementRules
 
     -- | The nominee accepts ownership through the registry, which moves the
@@ -275,13 +328,15 @@ template ClubRegistry
 
     -- | The owner closes a club once its factory has no unsettled markets
     -- (Solana's `close_club`). The club contract is archived with its roster,
-    -- listing and invitations, and the owner's club slot is freed. Its
-    -- markets stay redeemable and its number is never reused.
+    -- listing and invitations, the whole security deposit goes back to the
+    -- owner, and the owner's club slot is freed. Its markets stay redeemable
+    -- and its number is never reused.
     choice ClubRegistry_CloseClub : ContractId ClubRegistry
       with
         owner : Party
         club : ContractId Club
         factory : ContractId OutcomiaMarketFactory
+        extraArgs : ExtraArgs
       controller owner
       do
         current <- fetch club
@@ -291,9 +346,35 @@ template ClubRegistry
         issuing <- fetch factory
         assertMsg "That factory is not this club's" (issuing.ref == current.factoryRef)
         assertMsg "Settle every club market first" (null issuing.live)
+        case current.deposit of
+          None -> pure ()
+          Some state -> do
+            _ <- exercise state.escrow ClubDeposit_Refund with recipient = owner; extraArgs
+            pure ()
         archive club
         let left = ownedBy owned owner - 1
         create this with owned = if left > 0 then Map.insert owner left owned else Map.delete owner owned
+
+    -- | The owner of a club created before the deposit rule opens its empty
+    -- deposit escrow, which also applies the rule to the club.
+    -- Inputs: the owner and the club. Errors: another deployment's club, not
+    -- the owner, no deposit rule, or a deposit already open. Result: the club.
+    nonconsuming choice ClubRegistry_OpenDeposit : ContractId Club
+      with
+        owner : Party
+        club : ContractId Club
+      controller owner
+      do
+        current <- fetch club
+        assertMsg "That club does not belong to this registry"
+          (current.operator == operator && current.ref.namespace == protocolName)
+        assertMsg "Only the club owner can open its deposit" (current.owner == owner)
+        rule <- case rules.deposit of
+          Some r -> pure r
+          None -> abort "Club deposits are not set up yet"
+        assertMsg "This club already has a deposit" (current.deposit == None)
+        escrow <- emptyDeposit operator vault protocolName current.ref rule
+        exercise club Club_RecordDeposit with escrow; rule
 
     -- | Operator-managed collateral for clubs created from now on.
     choice ClubRegistry_SetAssets : ContractId ClubRegistry
@@ -329,6 +410,10 @@ template Club
     requests : [ClubJoinRequest]
     -- | The track of the creator's grant when the club was created; a badge.
     creatorTrack : ClubCreatorTrack
+    -- | The registry's deposit rule as of creation or 'Club_ApplyRules'.
+    depositRule : Optional ClubDepositRule
+    -- | The club's deposit escrow, once opened.
+    deposit : Optional ClubDepositState
   where
     signatory operator, owner
     observer members, map (\i -> i.invitee) invitations, map (\r -> r.requester) requests
@@ -339,8 +424,15 @@ template Club
       admit party action _ = do
         assertMsg "A current membership of this club is required" (party `elem` members)
         case action of
-          MF.CreateMarket -> assertMsg "Only club admins may create markets in this club"
-            (marketPolicy == AnyMember || party `elem` admins)
+          MF.CreateMarket -> do
+            assertMsg "Only club admins may create markets in this club"
+              (marketPolicy == AnyMember || party `elem` admins)
+            -- Below the minimum the club keeps its markets but creates none.
+            case depositRule of
+              None -> pure ()
+              Some rule -> assertMsg
+                "The club's security deposit is below its minimum; the owner must top it up to create markets"
+                (depositAmount this >= minimumFor rule kind)
           _ -> pure ()
       excludes party = not (party `elem` members)
 
@@ -488,14 +580,93 @@ template Club
         synced <- syncFactory factory factoryRef replacement
         pure ClubUpdated with club = next; factory = synced
 
-    -- | The operator applies current platform caps to this club. Lowering a
-    -- cap never removes members or admins; it only blocks further growth.
+    -- | The operator applies current platform caps and the deposit rule to
+    -- this club. Lowering a cap never removes members or admins; it only
+    -- blocks further growth. A higher deposit minimum only blocks new markets.
+    -- Errors: rules outside the contract limits, or a deposit rule removed or
+    -- in another token.
     choice Club_ApplyRules : ContractId Club
       with rules : ClubRules
       controller operator
       do
         assertMsg "Club rules must be within the contract limits" (validRules rules)
-        create this with memberCap = memberCapFor rules kind; adminCap = rules.maxClubAdmins
+        assertMsg "The club deposit token is fixed once set"
+          (keepsDepositToken depositRule rules.deposit)
+        create this with
+          memberCap = memberCapFor rules kind; adminCap = rules.maxClubAdmins
+          depositRule = rules.deposit
+
+    -- | The registry records a newly opened deposit escrow and its rule
+    -- ('ClubRegistry_OpenDeposit'). Inputs: the escrow and the rule. Errors:
+    -- a deposit already open, an escrow of another club or token, or a rule
+    -- in another token. Result: the club.
+    choice Club_RecordDeposit : ContractId Club
+      with
+        escrow : ContractId ClubDeposit
+        rule : ClubDepositRule
+      controller operator
+      do
+        assertMsg "This club already has a deposit" (deposit == None)
+        assertMsg "The club deposit token is fixed once set"
+          (keepsDepositToken depositRule (Some rule))
+        opened <- fetch escrow
+        assertMsg "That deposit belongs to another club or token"
+          (opened.club == ref && opened.instrument == rule.instrument)
+        create this with
+          depositRule = Some rule
+          deposit = Some ClubDepositState with escrow; amount = opened.amount
+
+    -- | The owner tops up the security deposit from their account in the
+    -- deposit token (Solana's `deposit_club_usdc`). Inputs: the account, the
+    -- amount and registry context. Errors: no deposit open, a nonpositive or
+    -- uncovered amount, another wallet's or token's account, or a total below
+    -- this club type's minimum. Result: the club and the account successor.
+    choice Club_TopUpDeposit : (ContractId Club, ContractId AssetBalance)
+      with
+        balance : ContractId AssetBalance
+        amount : Decimal
+        extraArgs : ExtraArgs
+      controller owner
+      do
+        state <- openDeposit this
+        let total = state.amount + amount
+        case depositRule of
+          None -> pure ()
+          Some rule -> assertMsg "The deposit must reach this club type's minimum"
+            (total >= minimumFor rule kind)
+        (escrow, account) <- exercise state.escrow ClubDeposit_Add with
+          payer = owner; balance; added = amount; extraArgs
+        next <- create this with deposit = Some ClubDepositState with escrow; amount = total
+        pure (next, account)
+
+    -- | The owner withdraws deposit above the current type's minimum (all of
+    -- it without a rule), only while no club market is live. Canton keeps no
+    -- per-club dispute holds, so this replaces Solana's refund on switching to
+    -- private. Inputs: the club factory, the amount and registry context.
+    -- Errors: another factory, a live club market, no deposit, or an amount
+    -- that is nonpositive or above the excess. Result: the club and the
+    -- owner's wallet holdings.
+    choice Club_WithdrawDeposit : (ContractId Club, [ContractId H.Holding])
+      with
+        factory : ContractId OutcomiaMarketFactory
+        amount : Decimal
+        extraArgs : ExtraArgs
+      controller owner
+      do
+        issuing <- fetch factory
+        assertMsg "That factory is not this club's" (issuing.ref == factoryRef)
+        assertMsg "Settle every club market before withdrawing deposit" (null issuing.live)
+        state <- openDeposit this
+        let minimum = case depositRule of
+              Some rule -> minimumFor rule kind
+              None -> 0.0
+        assertMsg "A withdrawal must be positive and leave the club type's minimum"
+          (amount > 0.0 && amount <= state.amount - minimum)
+        (escrow, paid) <- exercise state.escrow ClubDeposit_Release with
+          recipient = owner; released = amount; extraArgs
+        next <- create this with
+          deposit = Some ClubDepositState with escrow; amount = state.amount - amount
+        pure (next, paid)
 
     -- | The owner withdraws fees owed to the club from one of its markets'
     -- order books, to the owner's own wallet.
@@ -542,8 +713,9 @@ template Club
     -- | The owner switches the club between private and public (Solana's
     -- `set_club_kind`); the member cap follows the registry's current rules.
     -- Becoming private needs at most the private cap and drops the listing
-    -- and pending join requests. Canton clubs hold no security deposit, so
-    -- nothing is paid or refunded.
+    -- and pending join requests. Under a deposit rule, becoming public needs
+    -- the deposit at the public minimum: top it up first. Nothing is refunded
+    -- on becoming private; 'Club_WithdrawDeposit' takes out the excess.
     choice Club_SetKind : ContractId Club
       with
         registry : ContractId ClubRegistry
@@ -559,7 +731,12 @@ template Club
           PrivateClub -> do
             assertMsg "The club has more members than a private club allows" (length members <= cap)
             create this with kind = replacementKind; memberCap = cap; listing = None; requests = []
-          PublicClub -> create this with kind = replacementKind; memberCap = cap
+          PublicClub -> do
+            case depositRule of
+              None -> pure ()
+              Some rule -> assertMsg "Top up the deposit to the public minimum first"
+                (depositAmount this >= rule.publicMinimum)
+            create this with kind = replacementKind; memberCap = cap
 
     -- | The owner removes the listing; pending requests stay until they are
     -- handled or expire.
@@ -663,7 +840,8 @@ validClub c =
   c.factoryRef.operator == c.operator &&
   (case c.pendingOwner of
     None -> True
-    Some party -> party /= c.owner && party `elem` c.members)
+    Some party -> party /= c.owner && party `elem` c.members) &&
+  depositAmount c >= 0.0
   where
     invitees = map (\i -> i.invitee) c.invitations
     requesters = map (\r -> r.requester) c.requests
@@ -686,6 +864,23 @@ requestFrom : Party -> [ClubJoinRequest] -> Update ClubJoinRequest
 requestFrom requester requests = case filter (\r -> r.requester == requester) requests of
   request :: _ -> pure request
   [] -> abort "There is no pending join request from that wallet"
+
+-- | The club's deposit; zero before one is opened.
+depositAmount : Club -> Decimal
+depositAmount club = maybe 0.0 (\state -> state.amount) club.deposit
+
+-- | Input: a club. Errors: no deposit open. Result: its deposit.
+openDeposit : Club -> Update ClubDepositState
+openDeposit club = case club.deposit of
+  Some state -> pure state
+  None -> abort "This club has no deposit yet; open it first"
+
+-- | Inputs: the registry's signatories, the club and the rule. Result: an
+-- empty deposit escrow for the club.
+emptyDeposit : Party -> Party -> Text -> MF.PolicyRef -> ClubDepositRule -> Update (ContractId ClubDeposit)
+emptyDeposit operator vault protocolName club rule = create ClubDeposit with
+  operator; vault; protocolName; club; instrument = rule.instrument
+  factory = None; amount = 0.0; cash = None
 
 -- | Joins stop at the club's member cap.
 requireRoom : Club -> Update ()

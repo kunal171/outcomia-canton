@@ -1,0 +1,124 @@
+-- | Club security deposits (Solana's club deposits, milestone 2a).
+--
+-- One 'ClubDeposit' per club holds its deposit in the platform's deposit
+-- token, as one vault holding of exactly `amount`. The operator and the vault
+-- sign it, so it is created only through the club registry, and every change
+-- goes through the club's own choices: the owner tops it up from their
+-- account, withdraws above the minimum while no club market is live, and gets
+-- it all back when the club closes. The 'Club' records the escrow and its
+-- amount; the escrow holds the tokens.
+module Outcomia.ClubDeposits where
+
+import Canton.MarketFactory qualified as MF
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.TransferInstructionV2 qualified as T
+import Splice.Api.Token.MetadataV1 (ExtraArgs)
+import Outcomia.Assets
+import Outcomia.Custody
+import Outcomia.Types (CollateralInstrument)
+import Outcomia.Validation (boundedText)
+
+template ClubDeposit
+  with
+    operator : Party
+    vault : Party
+    protocolName : Text
+    -- | The club this deposit belongs to.
+    club : MF.PolicyRef
+    instrument : CollateralInstrument
+    -- | Registry factory of the first top-up; every later one must match.
+    factory : Optional (ContractId T.TransferFactory)
+    amount : Decimal
+    -- | One vault holding of exactly `amount`; none while it is zero.
+    cash : Optional (ContractId H.Holding)
+  where
+    signatory operator, vault
+    ensure operator /= vault && boundedText 64 protocolName && MF.validPolicyRef club &&
+      club.operator == operator && boundedText 128 instrument.id && amount >= 0.0 &&
+      ((amount == 0.0) == (cash == None)) && (cash == None || factory /= None)
+
+    -- | Inputs: the payer's account in the deposit token, the amount and
+    -- registry context. Errors: a nonpositive amount, an account of another
+    -- deployment, wallet or token, another registry factory, or an amount the
+    -- account doesn't cover. Result: the successor deposit, holding `added`
+    -- more, and the payer's account successor.
+    choice ClubDeposit_Add : (ContractId ClubDeposit, ContractId AssetBalance)
+      with
+        payer : Party
+        balance : ContractId AssetBalance
+        added : Decimal
+        extraArgs : ExtraArgs
+      controller operator, payer
+      do
+        assertMsg "A deposit top-up must be positive" (added > 0.0)
+        account <- fetch balance
+        assertMsg "That account is not the payer's account in the deposit token"
+          (account.operator == operator && account.vault == vault &&
+            account.protocolName == protocolName && account.owner == payer &&
+            account.instrument == instrument)
+        assertMsg "That account uses another registry factory"
+          (factory == None || factory == Some account.factory)
+        -- Example: a deposit of 100 and a top-up of 50 leave one vault holding
+        -- of 150 here and the account 50 lower; both old holdings are spent.
+        moved <- exercise balance AssetBalance_Repartition with
+          otherCash = cash; otherAmount = amount; delta = negate added; extraArgs
+        next <- create this with
+          amount = amount + added; cash = moved.otherCash; factory = Some account.factory
+        pure (next, moved.balance)
+
+    -- | Inputs: the recipient, the amount and registry context. Errors: a
+    -- nonpositive amount or more than the deposit, the vault as recipient, or
+    -- backing that doesn't equal the deposit. Result: the successor deposit,
+    -- which may be zero, and the recipient's wallet holdings. The recipient
+    -- authorizes too, because the token transfer needs both owners.
+    choice ClubDeposit_Release : (ContractId ClubDeposit, [ContractId H.Holding])
+      with
+        recipient : Party
+        released : Decimal
+        extraArgs : ExtraArgs
+      controller operator, recipient
+      do
+        assertMsg "A release must be positive and at most the deposit"
+          (released > 0.0 && released <= amount)
+        assertMsg "The vault cannot receive a club deposit" (recipient /= vault)
+        validateDeposit this
+        registry <- depositFactory this
+        intent <- transferIntent vault recipient released (optionalHoldings cash) extraArgs
+        result <- transferExact registry instrument intent
+        change <- canonicalOptional (amount - released) result.change
+        next <- create this with amount = amount - released; cash = change
+        pure (next, result.received)
+
+    -- | Inputs: the recipient and registry context. Errors: the vault as
+    -- recipient or backing that doesn't equal the deposit. Result: the whole
+    -- deposit in the recipient's wallet (nothing for a zero deposit); the
+    -- deposit is archived.
+    choice ClubDeposit_Refund : [ContractId H.Holding]
+      with
+        recipient : Party
+        extraArgs : ExtraArgs
+      controller operator, recipient
+      do
+        assertMsg "The vault cannot receive a club deposit" (recipient /= vault)
+        validateDeposit this
+        case cash of
+          None -> pure []
+          Some holding -> do
+            registry <- depositFactory this
+            intent <- transferIntent vault recipient amount [holding] extraArgs
+            result <- transferExact registry instrument intent
+            assertMsg "Deposit refund must leave no change" (null result.change)
+            pure result.received
+
+-- | Input: a deposit. Errors: backing that doesn't equal its amount.
+validateDeposit : ClubDeposit -> Update ()
+validateDeposit deposit = do
+  total <- holdingTotal (H.InstrumentId deposit.instrument.admin deposit.instrument.id)
+    (H.Account (Some deposit.vault) None "") (optionalHoldings deposit.cash)
+  assertMsg "Deposit backing does not equal the deposit" (total == deposit.amount)
+
+-- | Input: a funded deposit. Result: the registry factory that paid it in.
+depositFactory : ClubDeposit -> Update (ContractId T.TransferFactory)
+depositFactory deposit = case deposit.factory of
+  Some registry -> pure registry
+  None -> abort "This deposit has no registry factory"
