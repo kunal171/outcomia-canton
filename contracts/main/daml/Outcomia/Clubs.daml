@@ -19,6 +19,10 @@
 -- registry counts owned clubs, so creation and ownership transfer go through
 -- it. Only public clubs may carry a listing; a protocol admin verifies it
 -- before it admits join requests (public) or direct joins (open).
+--
+-- Creator grants (docs/clubs.md, "Who can open a club"): creating a club or
+-- accepting club ownership needs a grant a protocol admin recorded in the
+-- registry for that wallet, as on Solana.
 module Outcomia.Clubs where
 
 import Canton.MarketFactory qualified as MF
@@ -93,6 +97,20 @@ memberCapFor : ClubRules -> ClubKind -> Int
 memberCapFor r PublicClub = r.publicMemberCap
 memberCapFor r PrivateClub = r.privateMemberCap
 
+-- | How a wallet qualified to open clubs (Solana's `ClubCreatorTrack`). The
+-- ledger only records it; the granting admin checks the track's rule first.
+data ClubCreatorTrack
+  = Leaderboard | Official | ActiveMember | Forecaster | GraduatedMember
+  | Vouched | Creator | Stake | Event
+  deriving (Eq, Show)
+
+-- | A wallet's permission to create clubs and accept club ownership.
+data ClubCreatorGrant = ClubCreatorGrant with
+    track : ClubCreatorTrack
+    grantedBy : Party
+    grantedAt : Time
+  deriving (Eq, Show)
+
 -- | A pending, seven-day invitation.
 data ClubInvitation = ClubInvitation with
     invitee : Party
@@ -130,8 +148,15 @@ maxJoinRequests = 64
 ownedBy : Map Party Int -> Party -> Int
 ownedBy owned party = fromOptional 0 (Map.lookup party owned)
 
+-- | Inputs: the registry's grants and a wallet. Errors: no grant.
+creatorGrant : Map Party ClubCreatorGrant -> Party -> Update ClubCreatorGrant
+creatorGrant creators wallet = case Map.lookup wallet creators of
+  Some grant -> pure grant
+  None -> abort "This wallet needs a club creator grant"
+
 -- | Allocates club numbers for one deployment and the collateral club
--- factories admit. Any party may create a club and becomes its owner.
+-- factories admit. A wallet with a creator grant may create a club and
+-- becomes its owner.
 template ClubRegistry
   with
     operator : Party
@@ -142,6 +167,8 @@ template ClubRegistry
     rules : ClubRules
     -- | Clubs each wallet owns right now.
     owned : Map Party Int
+    -- | Wallets allowed to create clubs and accept club ownership.
+    creators : Map Party ClubCreatorGrant
   where
     signatory operator, vault
     ensure operator /= vault && boundedText 64 protocolName && nextClub > 0 &&
@@ -150,7 +177,7 @@ template ClubRegistry
 
     -- | Inputs: the owner, a club name and type. Result: the club and its own
     -- factory, which admits markets only through the club policy. The owner
-    -- must own fewer clubs than the platform limit.
+    -- needs a creator grant and must own fewer clubs than the platform limit.
     choice ClubRegistry_CreateClub : ClubCreated
       with
         owner : Party
@@ -158,6 +185,7 @@ template ClubRegistry
         kind : ClubKind
       controller owner
       do
+        grant <- creatorGrant creators owner
         assertMsg "Club names must be 1 to 64 characters without outer spaces" (MF.boundedLabel 64 name)
         assertMsg "Club number limit reached" (nextClub < 9223372036854775807)
         assertMsg "This wallet already owns the maximum number of clubs"
@@ -179,7 +207,38 @@ template ClubRegistry
           pendingOwner = None; marketPolicy = AdminsOnly; ref = clubRef; factoryRef
           createdAt = now; kind; memberCap = memberCapFor rules kind
           adminCap = rules.maxClubAdmins; listing = None; requests = []
+          creatorTrack = grant.track
         pure ClubCreated with registry = next; club; factory
+
+    -- | An active protocol admin lets a wallet create clubs and accept club
+    -- ownership, recording the track it qualified through. One grant per
+    -- wallet: to change the track, revoke and grant again.
+    choice ClubRegistry_GrantCreator : ContractId ClubRegistry
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        wallet : Party
+        track : ClubCreatorTrack
+      controller admin
+      do
+        Roles.checkAdmin roles operator protocolName None admin
+        assertMsg "This wallet already has a club creator grant" (not (Map.member wallet creators))
+        now <- getTime
+        let grant = ClubCreatorGrant with track; grantedBy = admin; grantedAt = now
+        create this with creators = Map.insert wallet grant creators
+
+    -- | Any active protocol admin revokes a grant. It stops new clubs only:
+    -- clubs the wallet owns keep running.
+    choice ClubRegistry_RevokeCreator : ContractId ClubRegistry
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        wallet : Party
+      controller admin
+      do
+        Roles.checkAdmin roles operator protocolName None admin
+        assertMsg "This wallet has no club creator grant" (Map.member wallet creators)
+        create this with creators = Map.delete wallet creators
 
     -- | The operator replaces the platform limits. They apply to clubs created
     -- afterwards; 'Club_ApplyRules' brings existing clubs in line. Lowering a
@@ -204,6 +263,7 @@ template ClubRegistry
         assertMsg "That club does not belong to this registry"
           (current.operator == operator && current.ref.namespace == protocolName)
         assertMsg "This wallet is not the nominated owner" (current.pendingOwner == Some nominee)
+        _ <- creatorGrant creators nominee
         assertMsg "This wallet already owns the maximum number of clubs"
           (ownedBy owned nominee < rules.maxOwnedClubs)
         let previous = current.owner
@@ -245,6 +305,8 @@ template Club
     adminCap : Int
     listing : Optional ClubListing
     requests : [ClubJoinRequest]
+    -- | The track of the creator's grant when the club was created; a badge.
+    creatorTrack : ClubCreatorTrack
   where
     signatory operator, owner
     observer members, map (\i -> i.invitee) invitations, map (\r -> r.requester) requests

@@ -39,11 +39,15 @@ setup = script do
   owner <- allocateParty "ClubOwner"
   bob <- allocateParty "ClubBob"
   outsider <- allocateParty "ClubOutsider"
+  now <- getTime
+  -- These wallets hold creator grants (ClubCreatorsTest covers granting).
+  let grant = ClubCreatorGrant with track = Official; grantedBy = a.operator; grantedAt = now
   registry <- submit [a.operator, custody.vault] do
     createCmd ClubRegistry with
       operator = a.operator; vault = custody.vault; protocolName = "outcomia"
       assets = [FactoryAsset with instrument = a.instrument; admission = a.admission]
       nextClub = 1; rules = defaultClubRules; owned = Map.empty
+      creators = Map.fromList [(owner, grant), (bob, grant), (outsider, grant)]
   created <- submit (actAs owner <> readAs a.operator) do
     exerciseCmd registry ClubRegistry_CreateClub with owner; name = "Chess club"; kind = PublicClub
   pure Fixture with custody; owner; bob; outsider; created
