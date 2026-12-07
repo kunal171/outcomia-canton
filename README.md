@@ -12,6 +12,7 @@ there is no separate Canton frontend.
   fee share, security deposits) and invite-only markets;
 - multi-outcome markets (2–8 outcomes) with full-set matching;
 - GameDay live markets: pause, reopen and settle during a match;
+- direct challenges: a stake on one side that one invited party can take;
 - on-ledger profile claims that link a Canton party to an Outcomia profile.
 
 **Not done:** public-network deployment and a live wallet smoke test. Canton
@@ -27,6 +28,7 @@ trading stays disabled in the app until both are verified.
 | [Clubs](docs/clubs.md) | Market factory standard, clubs, eligibility, rules, listings and security deposits |
 | [Multi-outcome markets](docs/multi-outcome-markets.md) | 2–8 outcomes, full-set matching, limits |
 | [GameDay live](docs/gameday-live.md) | Live operators, pausing, live settling and corrections |
+| [Direct challenges](docs/challenges.md) | Invited stakes outside the book: escrow, accept, cancel, expiry |
 | [Wallets](docs/wallets.md) | Loop and Console through CIP-0103 |
 | [Development](docs/development.md) | Build, tests, dependencies and the DPM path workaround |
 

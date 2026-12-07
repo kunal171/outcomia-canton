@@ -5,6 +5,9 @@
 -- Binding a final outcome consumes the live reserve and disables split/merge.
 -- The settled successor burns owned lots and credits exact collateral payouts.
 -- The dedicated vault and its approved registry remain custody trust boundaries.
+--
+-- Direct challenges ('Challenge') mint complete sets between two parties
+-- outside the order book; see docs/challenges.md.
 module Outcomia.Positions where
 
 import DA.List (unique)
@@ -18,6 +21,7 @@ import Outcomia.Binary
 import Canton.MarketFactory qualified as MF
 import Outcomia.Custody
 import Outcomia.Holdings (HoldingView(..), MarketHolding)
+import Outcomia.Matching qualified as Matching
 import Outcomia.Types
 import Outcomia.Validation (boundedText, termsErrors)
 
@@ -230,6 +234,55 @@ template MarketReserve
           pure (Some cid)
         pure MergeResult with reserve = next; balance = partition.balance; remainder
 
+    -- | Direct challenge (Solana's `create_challenge`). Inputs: challenger,
+    -- invited party, current market, the challenger's account, their side,
+    -- price per contract, quantity and registry context. Errors: a factory or
+    -- restricted market, a market that is not Open or past its close time, a
+    -- price not strictly between 0 and 1 or off the tick, an off-lot or
+    -- nonpositive quantity, a stake off the asset's precision, a foreign
+    -- account, too little available balance, or the challenger or vault as
+    -- invitee. Result: the stake, price × quantity, moves from the account
+    -- into the challenge's own vault holding. Nonconsuming: the reserve only
+    -- changes when the challenge is accepted. Example: YES at 0.60 × 10
+    -- moves 6 into the challenge.
+    nonconsuming choice MarketReserve_CreateChallenge : ChallengeCreated
+      with
+        challenger : Party
+        invitee : Party
+        market : ContractId BinaryMarket
+        balance : ContractId AssetBalance
+        outcome : Outcome
+        price : Decimal
+        quantity : Int
+        extraArgs : ExtraArgs
+      controller challenger
+      do
+        current <- fetch market
+        assertMsg "Market identity or immutable terms do not match reserve" (reserveOf current this)
+        assertMsg "Challenges are only for public protocol-root markets"
+          (current.factory == None && current.access == None)
+        now <- getTime
+        assertMsg "Challenges need an open market before its close time"
+          (current.status == Open && now < terms.closeAt)
+        assertMsg "Price must lie strictly between 0 and 1 and follow the market tick"
+          (Matching.validMatchPrice terms.priceTick price)
+        checkQuantity terms.quantityLot quantity
+        let stake = price * intToDecimal quantity
+        assertMsg "Stake must align to collateral precision"
+          (Numeric.roundNumeric assetDecimals Numeric.RoundingDown stake == stake)
+        checkBalance this challenger balance
+        moved <- exercise balance AssetBalance_Repartition with
+          otherCash = None; otherAmount = 0.0; delta = negate stake; extraArgs
+        cash <- case moved.otherCash of
+          Some cid -> pure cid
+          None -> abort "Challenge escrow must receive a holding"
+        challenge <- create Challenge with
+          key; vault; challenger; invitee
+          instrument = terms.collateral; factory
+          outcome; price; quantity; stake; cash
+          closeAt = terms.closeAt; createdAt = now
+        pure ChallengeCreated with challenge; balance = moved.balance
+
 -- | Inputs: reserve, caller and account ID. Rejects mismatched ownership, asset,
 -- factory, namespace or vault. Result: no mutation. No caller-selected factory or
 -- balance numbers can substitute for the signed, fetched account revision.
@@ -339,3 +392,187 @@ outcomePayout outcome yes no = case outcome of
   Resolution.YesWins -> intToDecimal yes
   Resolution.NoWins -> intToDecimal no
   Resolution.Invalid -> 0.5 * intToDecimal yes + 0.5 * intToDecimal no
+
+-- | Direct challenges: a challenger stakes one side of a public binary market
+-- that only one invited party can take, outside the order book and with no
+-- fee. The stake, price × quantity, sits in one vault holding owned by the
+-- challenge. Accepting moves it and the invitee's (1 − price) × quantity into
+-- the reserve and mints quantity complete sets, the challenger's side to the
+-- challenger and the other to the invitee, so payout is normal redemption.
+-- Cancelling (the challenger, at any time) or expiring (the operator, once
+-- trading stopped) returns the stake. Each choice consumes the challenge, so
+-- it pays out once. The operator co-signs it so that accepting can update
+-- the reserve; see docs/challenges.md.
+template Challenge
+  with
+    key : MarketKey
+    vault : Party
+    challenger : Party
+    -- | The only party that can accept.
+    invitee : Party
+    instrument : CollateralInstrument
+    factory : ContractId T.TransferFactory
+    -- | The challenger's side; the invitee gets the other one.
+    outcome : Outcome
+    -- | The challenger's price per contract, in collateral units.
+    price : Decimal
+    -- | Whole contracts each side receives on accept.
+    quantity : Int
+    -- | price × quantity, held in `cash`.
+    stake : Decimal
+    cash : ContractId H.Holding
+    -- | The market's close time: the operator may expire the challenge then.
+    closeAt : Time
+    createdAt : Time
+  where
+    signatory key.operator, vault, challenger
+    observer invitee
+    ensure key.operator /= vault && challenger /= vault && invitee /= vault &&
+      invitee /= challenger && key.marketId > 0 && boundedText 64 key.protocolName &&
+      boundedText 128 instrument.id && price > 0.0 && price < 1.0 && quantity > 0 &&
+      stake == price * intToDecimal quantity
+
+    -- | Solana's `accept_challenge`. Inputs: the current market, its live
+    -- reserve, the invitee's account and registry context. Errors: a market
+    -- that is not Open or past its close time, another market's reserve, an
+    -- account that is not the invitee's, a misbacked escrow or reserve, too
+    -- little available balance or a registry fault. Result: the challenge
+    -- ends, the reserve gains quantity complete sets backed by the stake and
+    -- the invitee's (1 − price) × quantity, and each side receives its lot.
+    -- No fee. Example: YES at 0.60 × 10: escrow 6 and invitee 4 into the
+    -- reserve; challenger 10 YES, invitee 10 NO.
+    choice Challenge_Accept : ChallengeAccepted
+      with
+        market : ContractId BinaryMarket
+        reserve : ContractId MarketReserve
+        balance : ContractId AssetBalance
+        extraArgs : ExtraArgs
+      controller invitee
+      do
+        current <- fetch market
+        pool <- fetch reserve
+        assertMsg "Reserve does not belong to this challenge"
+          (pool.key == key && pool.vault == vault && pool.factory == factory && reserveOf current pool)
+        now <- getTime
+        assertMsg "Challenges need an open market before its close time"
+          (current.status == Open && now < pool.terms.closeAt)
+        checkBalance pool invitee balance
+        escrow <- holdingTotal (H.InstrumentId instrument.admin instrument.id) (H.Account (Some vault) None "") [cash]
+        assertMsg "Challenge escrow does not equal its stake" (escrow == stake)
+        assertMsg "Complete-set supply limit reached" (quantity <= 9223372036854775807 - pool.completeSets)
+        -- The account move also checks that the reserve holds completeSets.
+        let held = intToDecimal pool.completeSets
+            taker = intToDecimal quantity - stake
+        paid <- exercise balance AssetBalance_Repartition with
+          otherCash = pool.cash; otherAmount = held; delta = negate taker; extraArgs
+        intent <- transferIntent vault vault (held + taker + stake)
+          (optionalHoldings paid.otherCash ++ [cash]) extraArgs
+        moved <- transferExact factory instrument intent
+        nextCash <- exactlyOne moved.received
+        exercise reserve Archive
+        next <- create pool with completeSets = pool.completeSets + quantity; cash = Some nextCash
+        let (yesOwner, noOwner) = if outcome == Yes then (challenger, invitee) else (invitee, challenger)
+        yesLot <- create PositionLot with key; vault; owner = yesOwner; yes = quantity; no = 0
+        noLot <- create PositionLot with key; vault; owner = noOwner; yes = 0; no = quantity
+        let (mine, theirs) = if outcome == Yes then (yesLot, noLot) else (noLot, yesLot)
+        pure ChallengeAccepted with
+          reserve = next; balance = paid.balance
+          challengerPosition = mine; inviteePosition = theirs
+
+    -- | Solana's `cancel_challenge` by its creator. Inputs: the challenger's
+    -- account and registry context. Errors: an account that is not the
+    -- challenger's for this asset and deployment, or a misbacked escrow.
+    -- Result: the whole stake back in the account and the challenge ended.
+    -- Works at any time, also after the market stopped or resolved.
+    choice Challenge_Cancel : ContractId AssetBalance
+      with
+        balance : ContractId AssetBalance
+        extraArgs : ExtraArgs
+      controller challenger
+      do
+        refundChallenge this balance extraArgs
+
+    -- | Solana's `cancel_challenge` by anyone once trading stops; on Canton
+    -- the operator, who sees every challenge and account. Inputs: the
+    -- challenger's account, proof that trading stopped (`None` once the close
+    -- time passed) and registry context. Errors: a market still trading, a
+    -- record of another market, an account that is not the challenger's or a
+    -- misbacked escrow. Result: as 'Challenge_Cancel'; the stake always goes
+    -- back to the challenger.
+    choice Challenge_Expire : ContractId AssetBalance
+      with
+        balance : ContractId AssetBalance
+        stopped : Optional TradingStop
+        extraArgs : ExtraArgs
+      controller key.operator
+      do
+        now <- getTime
+        case stopped of
+          None -> assertMsg "The market trades until its close time" (now >= closeAt)
+          Some record -> requireStopped key record
+        refundChallenge this balance extraArgs
+
+data ChallengeCreated = ChallengeCreated with
+    challenge : ContractId Challenge
+    balance : ContractId AssetBalance
+  deriving (Eq, Show)
+
+-- | The reserve successor, the invitee's account successor and both new lots.
+data ChallengeAccepted = ChallengeAccepted with
+    reserve : ContractId MarketReserve
+    balance : ContractId AssetBalance
+    challengerPosition : ContractId PositionLot
+    inviteePosition : ContractId PositionLot
+  deriving (Eq, Show)
+
+-- | A market's current record, showing that it stopped trading before its
+-- close time: the paused or closed market, or its proposal, dispute or final
+-- result. The same records as 'Outcomia.Orders.LiveStop', for any market.
+data TradingStop
+  = StopMarket (ContractId BinaryMarket)
+  | StopProposal (ContractId Resolution.ResolutionProposal)
+  | StopDispute (ContractId Resolution.DisputedProposal)
+  | StopFinal (ContractId Resolution.FinalResolution)
+  deriving (Eq, Show)
+
+-- | Inputs: a market key and a record. Errors: a record of another market, or
+-- a market that is still Open. Every record is signed by the key's operator.
+requireStopped : MarketKey -> TradingStop -> Update ()
+requireStopped key stop = do
+  (recordKey, trading) <- case stop of
+    StopMarket cid -> do
+      m <- fetch cid
+      pure (MarketKey m.operator m.protocolName m.marketId m.factory, m.status == Open)
+    StopProposal cid -> do
+      p <- fetch cid
+      pure (p.key, False)
+    StopDispute cid -> do
+      d <- fetch cid
+      pure (d.proposal.key, False)
+    StopFinal cid -> do
+      f <- fetch cid
+      pure (f.proposal.key, False)
+  assertMsg "That record is not this market's" (recordKey == key)
+  assertMsg "The market is still open" (not trading)
+
+-- | Inputs: a challenge and its challenger's account. Errors: another owner,
+-- asset, factory or deployment, or an escrow that does not hold the stake.
+-- Result: the account successor with the stake added back.
+refundChallenge : Challenge -> ContractId AssetBalance -> ExtraArgs -> Update (ContractId AssetBalance)
+refundChallenge c balance extraArgs = do
+  account <- fetch balance
+  assertMsg "Refund account does not belong to the challenger, asset or deployment"
+    (account.owner == c.challenger && account.operator == c.key.operator && account.vault == c.vault &&
+     account.protocolName == c.key.protocolName && account.instrument == c.instrument && account.factory == c.factory)
+  moved <- exercise balance AssetBalance_Repartition with
+    otherCash = Some c.cash; otherAmount = c.stake; delta = c.stake; extraArgs
+  pure moved.balance
+
+-- | Inputs: a market and a reserve. Result: whether the reserve is this
+-- market's, with the same identity, creator and immutable terms.
+reserveOf : BinaryMarket -> MarketReserve -> Bool
+reserveOf market reserve =
+  market.operator == reserve.key.operator && market.protocolName == reserve.key.protocolName &&
+  market.marketId == reserve.key.marketId && market.factory == reserve.key.scope &&
+  market.creator == reserve.creator && market.createdAt == reserve.createdAt &&
+  market.terms == reserve.terms
