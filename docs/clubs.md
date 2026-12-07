@@ -44,7 +44,7 @@ never changes when an implementation upgrades.
 | --- | --- | --- |
 | `ClubRegistry` | operator, vault | Numbers clubs, counts clubs per owner, holds the club rules and creator grants; `ClubRegistry_CreateClub` (a wallet with a grant) creates the club and its own factory |
 | `Club` | operator, owner / members, invitees | The whole roster, invitations, market policy, listing, caps and creator track; it implements `EligibilityPolicy` |
-| Club factory | operator, vault / club admins | An `OutcomiaMarketFactory` with `ByPolicy` the club; its admins stay in sync with the club |
+| Club factory | operator, vault / club admins | An `OutcomiaMarketFactory` with `ByPolicy` the club; its admins stay in sync with the club, and it lists the club's unsettled markets |
 
 - **Creator grants:** creating a club or accepting club ownership needs a grant
   for the wallet in `ClubRegistry.creators`, as on Solana.
@@ -98,6 +98,9 @@ These match Solana's club rules
 | Rule changes | `ClubRegistry_SetRules` applies to new clubs and `Club_ApplyRules` to an existing one; lowering a cap removes nobody |
 | Listing | `Club_SetListing`: request-to-join or open, a 1–32 character topic and up to 280 characters of description; any change clears verification |
 | Verification | `Club_VerifyListing` by a protocol-root admin; club-scoped roles are rejected, so a club can't verify itself |
+| Live markets | `OutcomiaMarketFactory.live` holds the numbers of a club factory's unsettled markets; each club market joins it at creation. Other factories keep it empty. |
+| Settling | `OutcomiaFactory_SettleMarket` or `OutcomiaFactory_SettleMultiMarket` (anyone), with the market's final result and its own book. The club's fees must be withdrawn and no club penalty may be due. Unlike Solana, a market that never traded still needs a final result: resolve it, or void it once stranded. |
+| Closing | `ClubRegistry_CloseClub` (owner), once no club market is live: it archives the club and frees the owner's club slot. Members keep their positions, and exits never need the club. Unlike Solana, there is no deposit to refund. |
 | Fee share | See [trading](trading.md#fees) |
 
 **Discovery:** the app's operator service discloses only verified public clubs.
@@ -115,3 +118,5 @@ are never disclosed. Requesters see the club only while their request is pending
 Members who are removed keep any data they already received. Outcome disputes
 (Solana milestone 3) are built; see [resolution](resolution.md#disputes). Club
 security deposits and penalties (milestones 2 and 4) are not built on Canton yet.
+A successful dispute of a club market records a penalty as due; as on Solana,
+nothing collects it yet, so that market stays live and its club cannot close.
