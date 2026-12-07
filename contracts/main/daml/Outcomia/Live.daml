@@ -1,0 +1,85 @@
+-- | GameDay live markets (Solana's `live_markets`): protocol-root binary
+-- markets that a match feed pauses and settles.
+--
+-- Active protocol admins name the live operators, usually a match-feed bot.
+-- A market's creator registers it as the live market of one fixture. Admins
+-- and live operators can then:
+--
+-- - pause trading the moment something happens on the pitch (Open → Paused);
+-- - cancel resting orders once trading stops, refunding each order's owner;
+-- - reopen a paused market once its book is empty, so nobody trades against
+--   prices set before the event;
+-- - propose the result as soon as it is known, before or after the close time,
+--   and correct it until it can be finalized.
+--
+-- A live market's review delay and dispute window are at most 15 minutes, so
+-- its result pays out 15 minutes after it is proposed. Operators never
+-- receive funds: cancellations refund the order's owner and settling only
+-- stores a proposal.
+module Outcomia.Live where
+
+import DA.List (unique)
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Validation (boundedText)
+
+-- | Longest review delay and dispute window of a live market: 15 minutes.
+liveSeconds : Int
+liveSeconds = 900
+
+-- | The live operators of one protocol lineage. The operator creates it once;
+-- active protocol-root admins add and remove operators.
+template LiveOperators
+  with
+    operator : Party
+    protocolName : Text
+    liveOperators : [Party]
+  where
+    signatory operator
+    observer liveOperators
+    ensure boundedText 64 protocolName && length liveOperators <= 64 && unique liveOperators
+
+    -- | Inputs: an active admin, its role contract and the new operator.
+    -- Errors: not a protocol-root admin, or already an operator.
+    choice LiveOperators_Add : ContractId LiveOperators
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        party : Party
+      controller admin
+      do
+        Roles.checkAdmin roles operator protocolName None admin
+        assertMsg "That party is already a live operator" (party `notElem` liveOperators)
+        create this with liveOperators = liveOperators ++ [party]
+
+    -- | Inputs: an active admin, its role contract and the operator to remove.
+    -- Errors: not a protocol-root admin, or not an operator.
+    choice LiveOperators_Remove : ContractId LiveOperators
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        party : Party
+      controller admin
+      do
+        Roles.checkAdmin roles operator protocolName None admin
+        assertMsg "That party is not a live operator" (party `elem` liveOperators)
+        create this with liveOperators = filter (/= party) liveOperators
+
+-- | How a party shows it may run live markets: as a current protocol-root
+-- admin (its role contract), or as a live operator.
+data LiveAuthority
+  = AsAdmin (ContractId Roles.ProtocolRoles)
+  | AsLiveOperator (ContractId LiveOperators)
+  deriving (Eq, Show)
+
+-- | Inputs: the deployment, the acting party and its authority. Errors: a
+-- role contract or operator list of another deployment or scope, or a party
+-- that is neither a protocol-root admin nor a live operator.
+checkLive : Party -> Text -> Party -> LiveAuthority -> Update ()
+checkLive operator protocolName actor authority = case authority of
+  AsAdmin roles -> Roles.checkAdmin roles operator protocolName None actor
+  AsLiveOperator cid -> do
+    desk <- fetch cid
+    assertMsg "Those live operators belong to another protocol"
+      (desk.operator == operator && desk.protocolName == protocolName)
+    assertMsg "Only an admin or a live operator can run live markets"
+      (actor `elem` desk.liveOperators)
