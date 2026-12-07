@@ -1,0 +1,111 @@
+-- | Club creator grants: a protocol admin lets a wallet create clubs and
+-- accept club ownership, recording its track. Mirrors Solana's
+-- `grant_club_creator` and `revoke_club_creator`.
+module Outcomia.ClubCreatorsTest where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Map qualified as Map
+import Outcomia.Binary
+import Outcomia.Clubs
+import Outcomia.ClubsTest qualified as CT
+import Outcomia.ProtocolRoles qualified as Roles
+
+data Granting = Granting with
+    f : CT.Fixture
+    admin : Party
+    otherAdmin : Party
+    newcomer : Party
+    roles : ContractId Roles.ProtocolRoles
+  deriving (Eq, Show)
+
+-- | Two protocol admins and a wallet without a grant. The club fixture's
+-- owner, Bob and the outsider already hold grants.
+setup : Script Granting
+setup = script do
+  f <- CT.setup
+  let a = f.custody.asset
+  admin <- allocateParty "GrantAdmin"
+  otherAdmin <- allocateParty "OtherGrantAdmin"
+  newcomer <- allocateParty "Newcomer"
+  protocol <- submit a.operator do
+    exerciseCmd a.protocol Protocol_SetAdmins with replacementAdmins = [a.operator, admin, otherAdmin]
+  pure Granting with f; admin; otherAdmin; newcomer; roles = toInterfaceContractId protocol
+
+grant : Granting -> Party -> ContractId ClubRegistry -> Party -> ClubCreatorTrack -> Commands (ContractId ClubRegistry)
+grant g admin registry wallet track = exerciseCmd registry ClubRegistry_GrantCreator with
+  admin; roles = g.roles; wallet; track
+
+revoke : Granting -> Party -> ContractId ClubRegistry -> Party -> Commands (ContractId ClubRegistry)
+revoke g admin registry wallet = exerciseCmd registry ClubRegistry_RevokeCreator with
+  admin; roles = g.roles; wallet
+
+createClub : Party -> ContractId ClubRegistry -> Commands ClubCreated
+createClub owner registry = exerciseCmd registry ClubRegistry_CreateClub with
+  owner; name = "Newcomers"; kind = PrivateClub
+
+grantOf : Granting -> ContractId ClubRegistry -> Party -> Script (Optional ClubCreatorGrant)
+grantOf g registry wallet = do
+  Some value <- queryContractId (CT.operatorOf g.f) registry
+  pure (Map.lookup wallet value.creators)
+
+test_creating_a_club_needs_a_creator_grant : Script ()
+test_creating_a_club_needs_a_creator_grant = script do
+  g <- setup
+  let f = g.f
+      registry = f.created.registry
+  CT.failsAs f g.newcomer do createClub g.newcomer registry
+  -- Only a protocol admin grants: not the wallet, not a club owner, and not
+  -- with the roles of a factory it administers.
+  forA_ [g.newcomer, f.owner] \party -> CT.failsAs f party do grant g party registry g.newcomer Forecaster
+  CT.failsAs f f.owner do
+    exerciseCmd registry ClubRegistry_GrantCreator with
+      admin = f.owner; roles = toInterfaceContractId f.created.factory; wallet = g.newcomer
+      track = Forecaster
+  granted <- CT.as f g.admin do grant g g.admin registry g.newcomer Forecaster
+  now <- getTime
+  recorded <- grantOf g granted g.newcomer
+  recorded === Some ClubCreatorGrant with track = Forecaster; grantedBy = g.admin; grantedAt = now
+  -- One grant per wallet.
+  CT.failsAs f g.otherAdmin do grant g g.otherAdmin granted g.newcomer Event
+  created <- CT.as f g.newcomer do createClub g.newcomer granted
+  club <- CT.clubValue f created.club
+  (club.owner, club.creatorTrack) === (g.newcomer, Forecaster)
+
+test_revoking_stops_new_clubs_only : Script ()
+test_revoking_stops_new_clubs_only = script do
+  g <- setup
+  let f = g.f
+  granted <- CT.as f g.admin do grant g g.admin f.created.registry g.newcomer Creator
+  created <- CT.as f g.newcomer do createClub g.newcomer granted
+  -- Any protocol admin revokes, not only the one who granted; nobody else.
+  CT.failsAs f g.newcomer do revoke g g.newcomer created.registry g.newcomer
+  CT.failsAs f f.owner do revoke g f.owner created.registry g.newcomer
+  revoked <- CT.as f g.otherAdmin do revoke g g.otherAdmin created.registry g.newcomer
+  None <- grantOf g revoked g.newcomer
+  CT.failsAs f g.otherAdmin do revoke g g.otherAdmin revoked g.newcomer
+  CT.failsAs f g.newcomer do createClub g.newcomer revoked
+  -- The club the wallet already owns keeps running.
+  _ <- CT.as f g.newcomer do
+    exerciseCmd created.club Club_Invite with inviter = g.newcomer; invitee = f.bob
+  -- A new track: grant again.
+  regranted <- CT.as f g.admin do grant g g.admin revoked g.newcomer Event
+  Some value <- grantOf g regranted g.newcomer
+  value.track === Event
+
+test_accepting_club_ownership_needs_a_grant : Script ()
+test_accepting_club_ownership_needs_a_grant = script do
+  g <- setup
+  let f = g.f
+  registry <- CT.as f g.admin do revoke g g.admin f.created.registry f.bob
+  club <- CT.admitWallet f f.created.club f.bob
+  nominated <- CT.as f f.owner do exerciseCmd club Club_Nominate with nominee = Some f.bob
+  let accept registry = exerciseCmd registry ClubRegistry_AcceptOwnership with
+        nominee = f.bob; club = nominated; factory = f.created.factory
+  CT.failsAs f f.bob do accept registry
+  regranted <- CT.as f g.admin do grant g g.admin registry f.bob ActiveMember
+  (_, transferred) <- CT.as f f.bob do accept regranted
+  value <- CT.clubValue f transferred.club
+  -- The badge keeps the creator's track.
+  (value.owner, value.creatorTrack) === (f.bob, Official)
