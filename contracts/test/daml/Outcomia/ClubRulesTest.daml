@@ -182,3 +182,41 @@ test_open_listings_admit_direct_joins_within_the_cap = script do
   failsAs f f.outsider do exerciseCmd joined Club_JoinOpen with wallet = f.outsider
   value <- clubValue f joined
   value.members === [f.owner, f.bob]
+
+test_owners_switch_between_private_and_public : Script ()
+test_owners_switch_between_private_and_public = script do
+  f <- setup
+  (admin, protocol) <- protocolWithAdmin f
+  dana <- allocateParty "ClubDana"
+  small <- setRules f f.created.registry
+    (defaultClubRules with publicMemberCap = 100; privateMemberCap = 2)
+  -- A verified public club with three members and a pending join request.
+  withBob <- admitWallet f f.created.club f.bob
+  members <- admitWallet f withBob f.outsider
+  listed <- as f f.owner do
+    exerciseCmd members Club_SetListing with
+      visibility = RequestToJoin; topic = "Chess"; description = ""
+  verified <- submit (actAs admin <> readAs (operatorOf f)) do
+    exerciseCmd listed Club_VerifyListing with verifier = admin; protocol; verified = True
+  requested <- as f dana do exerciseCmd verified Club_RequestJoin with requester = dana; note = "Hi"
+  let switch registry kind = exerciseCmd requested Club_SetKind with registry; replacementKind = kind
+  -- Only the owner, only to the other type, and within the private cap.
+  failsAs f f.bob do switch small PrivateClub
+  failsAs f f.owner do switch small PublicClub
+  failsAs f f.owner do switch small PrivateClub
+  roomy <- setRules f small (defaultClubRules with publicMemberCap = 100; privateMemberCap = 3)
+  other <- submit [operatorOf f, f.custody.vault] do
+    createCmd ClubRegistry with
+      operator = operatorOf f; vault = f.custody.vault; protocolName = "elsewhere"
+      assets = []; nextClub = 1; rules = defaultClubRules; owned = mempty; creators = mempty
+  failsAs f f.owner do switch other PrivateClub
+  private <- as f f.owner do switch roomy PrivateClub
+  value <- clubValue f private
+  (value.kind, value.memberCap, value.listing, value.requests) === (PrivateClub, 3, None, [])
+  failsAs f f.owner do
+    exerciseCmd private Club_SetListing with
+      visibility = RequestToJoin; topic = "Chess"; description = ""
+  -- Back to public: the cap follows the registry's public cap.
+  public <- as f f.owner do exerciseCmd private Club_SetKind with registry = roomy; replacementKind = PublicClub
+  again <- clubValue f public
+  (again.kind, again.memberCap) === (PublicClub, 100)
