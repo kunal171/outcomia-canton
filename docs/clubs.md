@@ -49,7 +49,8 @@ never changes when an implementation upgrades.
 | Contract | Signatories / observers | Purpose |
 | --- | --- | --- |
 | `ClubRegistry` | operator, vault | Numbers clubs, counts clubs per owner, holds the club rules and creator grants; `ClubRegistry_CreateClub` (a wallet with a grant) creates the club and its own factory |
-| `Club` | operator, owner / members, invitees | The whole roster, invitations, market policy, listing, caps and creator track; it implements `EligibilityPolicy` |
+| `Club` | operator, owner / members, invitees | The whole roster, invitations, market policy, listing, caps, creator track and deposit record; it implements `EligibilityPolicy` |
+| `ClubDeposit` | operator, vault | The club's security deposit: one vault holding of exactly its amount |
 | Club factory | operator, vault / club admins | An `OutcomiaMarketFactory` with `ByPolicy` the club; its admins stay in sync with the club, and it lists the club's unsettled markets |
 
 - **Creator grants:** creating a club or accepting club ownership needs a grant
@@ -96,7 +97,7 @@ These match Solana's club rules
 | Rule | Canton |
 | --- | --- |
 | Type | `PrivateClub` or `PublicClub`; only public clubs can be listed |
-| Switching type | `Club_SetKind` (owner); the member cap follows the registry's current rules. Becoming private needs at most the private cap and drops the listing and pending join requests. Unlike Solana, no security deposit is paid or refunded. |
+| Switching type | `Club_SetKind` (owner); the member cap follows the registry's current rules. Becoming private needs at most the private cap and drops the listing and pending join requests. Becoming public needs the deposit at the public minimum. See [security deposit](#security-deposit). |
 | Member caps | `publicMemberCap` / `privateMemberCap`, capped at 256 until membership moves to per-member contracts; every join path checks the cap |
 | Admin cap | `maxClubAdmins` (owner included), checked on promotion and ownership transfer |
 | Owned clubs | `ClubRegistry.owned`; creation and `ClubRegistry_AcceptOwnership` are refused at `maxOwnedClubs` |
@@ -106,8 +107,75 @@ These match Solana's club rules
 | Verification | `Club_VerifyListing` by a protocol-root admin; club-scoped roles are rejected, so a club can't verify itself |
 | Live markets | `OutcomiaMarketFactory.live` holds the numbers of a club factory's unsettled markets; each club market joins it at creation. Other factories keep it empty. |
 | Settling | `OutcomiaFactory_SettleMarket` or `OutcomiaFactory_SettleMultiMarket` (anyone), with the market's final result and its own book. The club's fees must be withdrawn and no club penalty may be due. Unlike Solana, a market that never traded still needs a final result: resolve it, or void it once stranded. |
-| Closing | `ClubRegistry_CloseClub` (owner), once no club market is live: it archives the club and frees the owner's club slot. Members keep their positions, and exits never need the club. Unlike Solana, there is no deposit to refund. |
+| Closing | `ClubRegistry_CloseClub` (owner, with registry context), once no club market is live: it refunds the whole deposit to the owner, archives the club and frees the owner's club slot. Members keep their positions, and exits never need the club. |
 | Fee share | See [trading](trading.md#fees) |
+
+## Security deposit
+
+These match Solana's club deposits (outcomia `docs/clubs.md`, "Security
+deposit"), in one admitted token.
+
+**Rule.** `ClubRules.deposit` (`ClubDepositRule`): the token and a private and a
+public minimum, in whole token units. `0 < privateMinimum <= publicMinimum`.
+- **Fixed token:** once set, `ClubRegistry_SetRules` can't remove the rule or
+  change its token (Solana's `ClubDepositMintLocked`). The minimums can change.
+- **Per club:** a club keeps a copy in `Club.depositRule`, set at creation and
+  by `Club_ApplyRules`, which holds the club to the same token lock.
+
+**Escrow.** `ClubDeposit` (operator, vault) holds the deposit as one vault
+holding of exactly `amount`, as `AssetBalance` does. `Club.deposit` records the
+escrow and its amount.
+- **New clubs:** `ClubRegistry_CreateClub` opens an empty escrow when a rule is
+  set.
+- **Older clubs:** the owner opens one with `ClubRegistry_OpenDeposit`, which
+  also applies the rule to the club.
+
+**Paying** (`Club_TopUpDeposit`, owner, with registry context).
+- **Source:** the owner's `AssetBalance` in the deposit token. The first top-up
+  fixes the registry factory; later ones must use the same one.
+- **Amount:** positive, and the deposit after it must reach the club type's
+  minimum, as on Solana.
+- **Effect:** `AssetBalance_Repartition` moves the amount into the escrow's
+  holding in one transaction.
+
+**Market gate.** Under a rule, `admit` refuses `CreateMarket` while the deposit
+is below the minimum for the club's type. Existing markets keep trading,
+resolving and settling.
+
+**Switching type.**
+- **To public:** needs the deposit at the public minimum. Nothing is topped up
+  automatically; the app tops up first.
+- **To private:** nothing is refunded.
+
+**Withdrawing** (`Club_WithdrawDeposit`, owner, with the club factory and
+registry context): any amount above the current type's minimum, once no club
+market is live. The tokens go to the owner's wallet.
+
+**Closing:** `ClubRegistry_CloseClub` refunds the whole deposit to the owner
+with `ClubDeposit_Refund`. A zero deposit is just archived.
+
+**Ownership transfer:** the deposit stays with the club. Withdrawals and the
+refund go to the current owner, as on Solana.
+
+**Authority.** `ClubDeposit_Add` needs the operator and the payer;
+`ClubDeposit_Release` and `ClubDeposit_Refund` need the operator and the
+recipient, because the token transfer needs both owners. The club's choices
+supply that authority; nobody can pay an escrow out to the vault.
+
+**Differences from Solana.**
+- **One token:** Canton admits one token, so there are no SOL deposits, no Pyth
+  price and no SOL buffer.
+- **Refund on switching to private:** Solana refunds the deposit above the
+  private minimum automatically. Canton keeps no per-club dispute holds, so it
+  refunds nothing then; the owner withdraws the excess with
+  `Club_WithdrawDeposit` once no club market is live.
+- **Partial withdrawals:** Solana has none outside switching type. Canton allows
+  them, but only while no club market is live, which covers every open dispute
+  and due penalty.
+- **Rule changes:** Solana's rule is global. A Canton club follows the rule
+  copied to it, so the operator runs `Club_ApplyRules` to apply a new rule or
+  new minimums to existing clubs.
+- **Penalties:** not built yet (milestone 4), as on Solana.
 
 **Discovery:** the app's operator service discloses only verified public clubs.
 Disclosure hands over the whole club contract, including the roster. Private clubs
@@ -123,6 +191,7 @@ are never disclosed. Requesters see the club only while their request is pending
 
 Members who are removed keep any data they already received. Outcome disputes
 (Solana milestone 3) are built; see [resolution](resolution.md#disputes). Club
-security deposits and penalties (milestones 2 and 4) are not built on Canton yet.
+security deposits (milestone 2) are built; penalties (milestone 4) are not.
 A successful dispute of a club market records a penalty as due; as on Solana,
-nothing collects it yet, so that market stays live and its club cannot close.
+nothing collects it yet, so that market stays live, the club cannot close and
+the owner cannot withdraw deposit.
