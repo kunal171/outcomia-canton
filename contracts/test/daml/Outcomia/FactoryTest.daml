@@ -66,7 +66,7 @@ setupWithPolicy factoryId policyFor = script do
       operator = a.operator; vault = custody.vault; protocolName = "outcomia"; ref
       admins = [admin, secondAdmin]; policy = policyFor admin
       assets = [FactoryAsset with instrument = a.instrument; admission = a.admission]
-      nextNumber = 1; nextPolicyNumber = 1
+      nextNumber = 1; nextPolicyNumber = 1; live = []
   pure Fixture with custody; factory; ref; admin; secondAdmin; outsider
 
 setup : Script Fixture
@@ -128,14 +128,14 @@ test_creation_policies = script do
     createCmd OutcomiaMarketFactory with
       operator = a.operator; vault = admins.custody.vault; protocolName = "outcomia"
       ref = (admins.ref with factoryId = "empty"); admins = [admins.admin]; policy = MF.Allowlist []
-      assets = []; nextNumber = 1; nextPolicyNumber = 1
+      assets = []; nextNumber = 1; nextPolicyNumber = 1; live = []
   -- Any party: an outsider creates through an open instance in the same deployment.
   open <- submit [a.operator, admins.custody.vault] do
     createCmd OutcomiaMarketFactory with
       operator = a.operator; vault = admins.custody.vault; protocolName = "outcomia"
       ref = (admins.ref with factoryId = "open"); admins = [admins.admin]; policy = MF.AnyParty
       assets = [FactoryAsset with instrument = a.instrument; admission = a.admission]
-      nextNumber = 1; nextPolicyNumber = 1
+      nextNumber = 1; nextPolicyNumber = 1; live = []
   created <- createAs admins (iface open) admins.outsider (standardTerms a)
   created.ref === MF.MarketRef with factory = (admins.ref with factoryId = "open"); number = 1
 
@@ -199,7 +199,7 @@ test_scope_isolation_for_management = script do
     createCmd OutcomiaMarketFactory with
       operator = a.operator; vault = f.custody.vault; protocolName = "outcomia"
       ref = (f.ref with factoryId = "other"); admins = [f.outsider]; policy = MF.AnyParty
-      assets = []; nextNumber = 1; nextPolicyNumber = 1
+      assets = []; nextNumber = 1; nextPolicyNumber = 1; live = []
   submitMustFail (actAs f.outsider <> readAs a.operator) do
     exerciseCmd market Binary_FactoryClose with actor = f.outsider; roles = factoryRoles other; reason = "No"
   -- The reserved protocol ID cannot be claimed by a factory instance.
@@ -207,7 +207,7 @@ test_scope_isolation_for_management = script do
     createCmd OutcomiaMarketFactory with
       operator = a.operator; vault = f.custody.vault; protocolName = "outcomia"
       ref = (f.ref with factoryId = "protocol"); admins = [f.admin]; policy = MF.AnyParty
-      assets = []; nextNumber = 1; nextPolicyNumber = 1
+      assets = []; nextNumber = 1; nextPolicyNumber = 1; live = []
   -- Any current admin of the issuing factory may close, not only the creator.
   closed <- submit (actAs f.secondAdmin <> readAs a.operator) do
     exerciseCmd market Binary_FactoryClose with actor = f.secondAdmin; roles = factoryRoles current; reason = "Paused by admin"

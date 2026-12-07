@@ -22,6 +22,7 @@ import Outcomia.MultiOutcome
 import Outcomia.Orders
 import Outcomia.Positions
 import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Resolution qualified as Resolution
 import Outcomia.Types
 import Outcomia.Validation
 
@@ -47,13 +48,16 @@ template OutcomiaMarketFactory
     nextNumber : Int
     -- | Counter for policy references issued by this factory (invite lists).
     nextPolicyNumber : Int
+    -- | Club factories: numbers of their markets that are not settled yet
+    -- (Solana's `live_markets`). A club closes only when this is empty.
+    live : [Int]
   where
     signatory operator, vault
     observer admins
     ensure operator /= vault && boundedText 64 protocolName && MF.validFactoryRef ref &&
       ref.operator == operator && ref.namespace == protocolName &&
       ref.factoryId /= "protocol" && validFactoryAdmins admins && nextNumber > 0 &&
-      nextPolicyNumber > 0 &&
+      nextPolicyNumber > 0 && unique live && all (\n -> n > 0 && n < nextNumber) live &&
       length assets <= 64 && unique (map (\a -> a.instrument) assets) &&
       validPolicy policy
 
@@ -103,6 +107,41 @@ template OutcomiaMarketFactory
         assertMsg "Creation policy lists must be 1 to 64 unique parties" (validPolicy replacementPolicy)
         create this with policy = replacementPolicy
 
+    -- | Anyone settles a finished club market so it no longer blocks closing
+    -- the club (Solana's `settle_club_market`): its result is final, the
+    -- club's fees in its book are withdrawn and no club penalty is due.
+    -- Holders redeem as before.
+    choice OutcomiaFactory_SettleMarket : ContractId OutcomiaMarketFactory
+      with
+        actor : Party
+        final : ContractId Resolution.FinalResolution
+        book : ContractId OrderBook
+      controller actor
+      do
+        result <- fetch final
+        orders <- fetch book
+        assertMsg "That order book is not this market's" (orders.key == result.proposal.key)
+        assertMsg "Withdraw the club's fees from this market first" (orders.clubFees == 0.0)
+        assertMsg "A club penalty is due on this market"
+          (not (optional False (\d -> d.clubPenaltyDue) result.dispute))
+        settleLive this result.proposal.key
+
+    -- | The multi-outcome counterpart of 'OutcomiaFactory_SettleMarket'.
+    choice OutcomiaFactory_SettleMultiMarket : ContractId OutcomiaMarketFactory
+      with
+        actor : Party
+        final : ContractId MultiFinal
+        book : ContractId MultiBook
+      controller actor
+      do
+        result <- fetch final
+        orders <- fetch book
+        assertMsg "That order book is not this market's" (orders.key == result.proposal.key)
+        assertMsg "Withdraw the club's fees from this market first" (orders.clubFees == 0.0)
+        assertMsg "A club penalty is due on this market"
+          (not (optional False (\d -> d.clubPenaltyDue) result.dispute))
+        settleLive this result.proposal.key
+
     -- | Inputs: replacement admitted assets. Result: a new revision; existing
     -- markets keep the collateral binding they were created with.
     choice OutcomiaFactory_SetAssets : ContractId OutcomiaMarketFactory
@@ -143,6 +182,21 @@ template InviteListPolicy
 
 validInvitees : [Party] -> Bool
 validInvitees parties = length parties <= 256 && unique parties
+
+-- | Club factories admit creators through a club policy; only they count
+-- live markets.
+isClubPolicy : MF.CreationPolicy -> Bool
+isClubPolicy (MF.ByPolicy _) = True
+isClubPolicy _ = False
+
+-- | Inputs: a factory and the key of one of its markets. Errors: a market of
+-- another factory or one that is not live. Result: the factory without it.
+settleLive : OutcomiaMarketFactory -> MarketKey -> Update (ContractId OutcomiaMarketFactory)
+settleLive factory key = do
+  assertMsg "That market is not one of this factory's live markets"
+    (key.operator == factory.operator && key.protocolName == factory.protocolName &&
+      key.scope == Some factory.ref && key.marketId `elem` factory.live)
+  create factory with live = filter (/= key.marketId) factory.live
 
 -- | Party lists in a creation policy are bounded and unique.
 validPolicy : MF.CreationPolicy -> Bool
@@ -223,7 +277,9 @@ createBinary factory creator terms restriction instrument admitted now = do
     (lotNotional > 0.0 && aligned lotNotional)
   assertMsg "Invalid-result refunds must align with collateral precision"
     (aligned (0.5 * intToDecimal binary.quantityLot))
-  next <- create factory with nextNumber = factory.nextNumber + 1
+  next <- create factory with
+    nextNumber = factory.nextNumber + 1
+    live = if isClubPolicy factory.policy then factory.live ++ [factory.nextNumber] else factory.live
   let number = factory.nextNumber
       key = MarketKey with
         operator = factory.operator; protocolName = factory.protocolName
@@ -270,7 +326,9 @@ createMulti factory creator terms restriction instrument admitted now = do
      Numeric.roundNumeric admitted.assetDecimals Numeric.RoundingDown lotNotional == lotNotional)
   assertMsg "Invalid-result refunds (lot / outcomes) must align with collateral precision"
     (refundAligned multi.quantityLot (length multi.outcomes) admitted.assetDecimals)
-  next <- create factory with nextNumber = factory.nextNumber + 1
+  next <- create factory with
+    nextNumber = factory.nextNumber + 1
+    live = if isClubPolicy factory.policy then factory.live ++ [factory.nextNumber] else factory.live
   let number = factory.nextNumber
       key = MarketKey with
         operator = factory.operator; protocolName = factory.protocolName
