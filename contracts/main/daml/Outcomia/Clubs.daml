@@ -273,6 +273,28 @@ template ClubRegistry
         next <- create this with owned = Map.insert nominee (ownedBy released nominee + 1) released
         pure (next, updated)
 
+    -- | The owner closes a club once its factory has no unsettled markets
+    -- (Solana's `close_club`). The club contract is archived with its roster,
+    -- listing and invitations, and the owner's club slot is freed. Its
+    -- markets stay redeemable and its number is never reused.
+    choice ClubRegistry_CloseClub : ContractId ClubRegistry
+      with
+        owner : Party
+        club : ContractId Club
+        factory : ContractId OutcomiaMarketFactory
+      controller owner
+      do
+        current <- fetch club
+        assertMsg "That club does not belong to this registry"
+          (current.operator == operator && current.ref.namespace == protocolName)
+        assertMsg "Only the club owner can close it" (current.owner == owner)
+        issuing <- fetch factory
+        assertMsg "That factory is not this club's" (issuing.ref == current.factoryRef)
+        assertMsg "Settle every club market first" (null issuing.live)
+        archive club
+        let left = ownedBy owned owner - 1
+        create this with owned = if left > 0 then Map.insert owner left owned else Map.delete owner owned
+
     -- | Operator-managed collateral for clubs created from now on.
     choice ClubRegistry_SetAssets : ContractId ClubRegistry
       with replacementAssets : [FactoryAsset]
