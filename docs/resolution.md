@@ -60,8 +60,8 @@ verify the document.
 
 ## Disputes
 
-These match Solana's disputes (outcomia `docs/clubs.md`, Disputes). Multi-outcome
-markets don't have them yet.
+These match Solana's disputes (outcomia `docs/clubs.md`, Disputes), for binary
+and [multi-outcome](#multi-outcome-disputes) markets.
 
 **Settings** (`DisputeSettings`, operator):
 
@@ -101,8 +101,9 @@ can't.
   | `RuleInvalid` | Invalid, paying ½ per side | Refunded |
 
 - **Club penalty:** Overturn or Invalid on a factory market sets
-  `clubPenaltyDue` in the dispute record. Penalties aren't collected yet, as on
-  Solana.
+  `clubPenaltyDue` in the dispute record. Every factory market counts as a club
+  market here, as for the factory window and the club fee share. Penalties
+  aren't collected yet, as on Solana.
 
 **Expiry** (`DisputedProposal_Expire`, any party to the dispute, from
 `expiresAt`): the market becomes Invalid and the bond is forfeited, with no club
@@ -118,6 +119,35 @@ authorization, so a ruling can't send it directly.
 - Canton keeps no record of former factory admins, so an admin who left in the
   last 90 days is not excluded.
 - Refunds go to the disputer's wallet, not back to its balance.
+- Markets from a public (non-club) factory count as factory markets: they get
+  the factory window and can set `clubPenaltyDue`. On Solana, public markets
+  get the 3-day window.
+
+### Multi-outcome disputes
+
+Multi-outcome markets follow the same rules with their own templates. They are
+always factory markets, so they use the factory window and the ruler must be
+outside the issuing factory.
+
+- **Proposing:** `Multi_Propose` takes the `DisputeSettings` and fixes the
+  window on the `MultiProposal`; a correction restarts it, and
+  `MultiProposal_Finalize` waits for it.
+- **Opening:** `MultiProposal_Dispute` creates a `DisputedMultiProposal`, with
+  the same holder and bond checks.
+- **Ruling** (`DisputedMultiProposal_Rule`):
+
+  | Ruling | Result | Bond |
+  | --- | --- | --- |
+  | `MultiUphold` | Proposed result is final | Forfeited to the treasury |
+  | `MultiOverturn i` | Outcome `i`, a valid index other than the proposed winner; an invalid proposal can be overturned to any outcome | Refunded |
+  | `MultiRuleInvalid` | Invalid, refunding `1/N` per contract | Refunded |
+
+  Overturn and Invalid set `clubPenaltyDue`.
+- **Expiry** (`DisputedMultiProposal_Expire`): the result is Invalid and the
+  bond is forfeited, with no club penalty.
+- **Record:** `MultiFinal.dispute` holds the dispute, with `winnerIndex`
+  mirroring its result. `finalMultiResult` gives the result to pay, and
+  `MultiReserve_BindResolution` binds it.
 
 ## Finalization
 

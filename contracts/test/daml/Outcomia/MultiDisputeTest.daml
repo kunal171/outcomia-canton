@@ -1,0 +1,329 @@
+-- | Disputes on multi-outcome results: the window, holder-only disputes with
+-- a bond, rulings by a protocol admin outside the issuing factory, expiry and
+-- the result that binds. Mirrors Solana's multi-outcome disputes (outcomia
+-- `docs/clubs.md`, Disputes).
+module Outcomia.MultiDisputeTest where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Time (addRelTime, hours, seconds)
+import Outcomia.Binary (Protocol, Protocol_SetAdmins(..))
+import Outcomia.Custody
+import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeSettings
+import Outcomia.Factory
+import Outcomia.FactoryTest qualified as FT
+import Outcomia.Holdings (MarketHolding)
+import Outcomia.MultiOutcome
+import Outcomia.MultiOutcomeTest qualified as M
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.TokenHarness
+
+data Fixture = Fixture with
+    m : M.Market
+    protocol : ContractId Protocol
+    settings : ContractId DisputeSettings
+    ruler : Party
+    insider : Party
+    treasury : Party
+    lot : ContractId MultiLot
+    balance : ContractId AssetBalance
+    reserve : ContractId MultiReserve
+    proposal : ContractId MultiProposal
+  deriving (Eq, Show)
+
+-- | Alice holds 3 contracts of each of four outcomes and 2 free units; the
+-- second factory admin proposes `result`. The 2-hour window outlasts the
+-- 1-hour review delay; rulings have one day plus a one-day extension. The
+-- ruler is a protocol admin outside the factory; the insider is an admin of
+-- both.
+setupWith : MultiResult -> Script Fixture
+setupWith result = script do
+  m <- M.open
+  let a = FT.asset m.f
+  made <- M.split m 3
+  ruler <- allocatePartyByHint (PartyIdHint "MultiRuler")
+  insider <- allocatePartyByHint (PartyIdHint "MultiInsider")
+  treasury <- allocatePartyByHint (PartyIdHint "MultiTreasury")
+  protocol <- submit a.operator do
+    exerciseCmd a.protocol Protocol_SetAdmins with replacementAdmins = [a.operator, insider, ruler]
+  factory <- submit a.operator do
+    exerciseCmd m.factory OutcomiaFactory_SetAdmins with
+      replacementAdmins = [m.f.admin, m.f.secondAdmin, insider]
+  settings <- submit a.operator do
+    createCmd DisputeSettings with
+      operator = a.operator; protocolName = "outcomia"; vault = m.f.custody.vault
+      publicWindowSeconds = 900; factoryWindowSeconds = 7200; bondUnits = 1
+      rulingSeconds = 86400; extensionSeconds = 86400; treasury
+      readers = [a.alice, a.bob, ruler, insider, treasury]
+  setTime (addRelTime a.now (hours 25))
+  proposal <- submit (actAs m.f.secondAdmin <> readAs a.operator) do
+    exerciseCmd m.market Multi_Propose with
+      actor = m.f.secondAdmin; roles = FT.factoryRoles factory; disputes = settings
+      result; evidence = M.proofDoc
+  pure Fixture with
+    m = (m with factory); protocol; settings; ruler; insider; treasury
+    lot = made.position; balance = made.balance; reserve = made.reserve; proposal
+
+observers : Fixture -> [Party]
+observers f = let a = FT.asset f.m.f in [a.operator, a.issuer, f.m.f.custody.vault]
+
+openAs : Fixture -> Party -> ContractId AssetBalance -> ContractId MultiLot -> Commands MultiDisputeOpened
+openAs f disputer balance lot = exerciseCmd f.proposal MultiProposal_Dispute with
+  disputer; settings = f.settings; holding = toInterfaceContractId @MarketHolding lot
+  balance; extraArgs = C.registryContext
+
+-- | Alice disputes with her lot and balance.
+openDispute : Fixture -> Script MultiDisputeOpened
+openDispute f = do
+  let a = FT.asset f.m.f
+  submit (actAs a.alice <> readAs (observers f)) do openAs f a.alice f.balance f.lot
+
+ruleCmd : Fixture -> Party -> Optional (ContractId Roles.ProtocolRoles) -> ContractId DisputedMultiProposal -> MultiRuling -> Commands (ContractId MultiFinal)
+ruleCmd f admin scopeRoles disputed ruling = exerciseCmd disputed DisputedMultiProposal_Rule with
+  admin; roles = toInterfaceContractId @Roles.ProtocolRoles f.protocol; scopeRoles
+  ruling; extraArgs = C.registryContext
+
+factoryScope : Fixture -> Optional (ContractId Roles.ProtocolRoles)
+factoryScope f = Some (FT.factoryRoles f.m.factory)
+
+rule : Fixture -> ContractId DisputedMultiProposal -> MultiRuling -> Script (ContractId MultiFinal)
+rule f disputed ruling = submit (actAs f.ruler <> readAs (observers f)) do
+  ruleCmd f f.ruler (factoryScope f) disputed ruling
+
+loadFinal : Fixture -> ContractId MultiFinal -> Script MultiFinal
+loadFinal f cid = do
+  found <- queryContractId (FT.asset f.m.f).operator cid
+  case found of Some value -> pure value; None -> abort "Expected the final result"
+
+recordOf : MultiFinal -> Script MultiDisputeRecord
+recordOf final = case final.dispute of
+  Some value -> pure value
+  None -> abort "Expected a dispute record"
+
+walletOf : Fixture -> Party -> Script Decimal
+walletOf f party = do
+  holdings <- query @TestHolding (FT.asset f.m.f).issuer
+  pure (sum [h.amount | (_, h) <- holdings, h.account.owner == Some party])
+
+-- | Binds the final result and redeems Alice's lot. Result: the bound result
+-- and the payout.
+settleAndRedeem : Fixture -> ContractId MultiFinal -> ContractId AssetBalance -> Script (MultiResult, Decimal)
+settleAndRedeem f final balance = do
+  let a = FT.asset f.m.f
+  settled <- submit (actAs a.operator <> readAs (M.reads f.m.f)) do
+    exerciseCmd f.reserve MultiReserve_BindResolution with resolution = final
+  found <- queryContractId a.operator settled
+  bound <- case found of Some value -> pure value.result; None -> abort "Expected the settled reserve"
+  redemption <- M.redeem f.m settled balance [f.lot]
+  pure (bound, redemption.paid)
+
+test_multi_finalization_waits_for_the_dispute_window : Script ()
+test_multi_finalization_waits_for_the_dispute_window = script do
+  f <- setupWith (Winner 1)
+  let operator = (FT.asset f.m.f).operator
+  Some value <- queryContractId operator f.proposal
+  value.disputeWindowSeconds === 7200
+  value.disputeEndsAt === addRelTime value.proposedAt (seconds 7200)
+  -- The review delay (1 h) has passed, the window (2 h) has not.
+  setTime value.finalizableAt
+  submitMustFail operator do exerciseCmd f.proposal MultiProposal_Finalize
+  setTime value.disputeEndsAt
+  final <- submit operator do exerciseCmd f.proposal MultiProposal_Finalize
+  result <- loadFinal f final
+  result.dispute === None
+  finalMultiResult result === Winner 1
+  -- A forged window on a direct create is rejected.
+  forA_ [(value with disputeWindowSeconds = 899), (value with disputeEndsAt = value.proposedAt)] (\bad ->
+    submitMustFail [operator, value.creator] do createCmd bad)
+
+test_only_multi_holders_dispute_inside_the_window : Script ()
+test_only_multi_holders_dispute_inside_the_window = script do
+  f <- setupWith (Winner 1)
+  let a = FT.asset f.m.f
+  Some value <- queryContractId a.operator f.proposal
+  -- Bob holds no lot of this market, so Alice's lot and balance do not help.
+  submitMustFail (actAs a.bob <> readAs (observers f ++ [a.alice])) do openAs f a.bob f.balance f.lot
+  -- Test-only lots from trusted signers: another market's, or another owner's.
+  let vault = f.m.f.custody.vault
+  foreign <- submit [vault, a.alice] do
+    createCmd MultiLot with
+      key = (value.key with marketId = 99); vault; owner = a.alice; counts = [1, 0, 0, 0]
+  bobs <- submit [vault, a.bob] do
+    createCmd MultiLot with key = value.key; vault; owner = a.bob; counts = [1, 0, 0, 0]
+  forA_ [foreign, bobs] (\lot -> submitMustFail (actAs a.alice <> readAs (observers f ++ [a.bob])) do
+    openAs f a.alice f.balance lot)
+  -- Bob holds a lot but cannot bond with Alice's balance.
+  submitMustFail (actAs a.bob <> readAs (observers f ++ [a.alice])) do openAs f a.bob f.balance bobs
+  -- Settings of another protocol are refused.
+  other <- submit a.operator do
+    createCmd DisputeSettings with
+      operator = a.operator; protocolName = "other"; vault = f.m.f.custody.vault
+      publicWindowSeconds = 900; factoryWindowSeconds = 900; bondUnits = 1
+      rulingSeconds = 60; extensionSeconds = 0; treasury = f.treasury; readers = [a.alice]
+  submitMustFail (actAs a.alice <> readAs (observers f)) do
+    exerciseCmd f.proposal MultiProposal_Dispute with
+      disputer = a.alice; settings = other; holding = toInterfaceContractId @MarketHolding f.lot
+      balance = f.balance; extraArgs = C.registryContext
+  -- Inside the window, the holder's bond moves to escrow.
+  setTime (addRelTime value.disputeEndsAt (seconds (-1)))
+  opened <- openDispute f
+  account <- C.loadAccount f.m.f.custody opened.balance
+  account.available === 1.0
+  escrows <- query @BondEscrow f.m.f.custody.vault
+  case escrows of
+    [(_, escrow)] -> do
+      escrow.owner === a.alice
+      escrow.amount === 1.0
+      escrow.purpose === "dispute"
+    _ -> abort "Expected one bond escrow"
+  -- The proposal is gone: no correction or finalization.
+  submitMustFail (actAs f.m.f.admin <> readAs (observers f ++ [f.m.f.secondAdmin])) do
+    exerciseCmd f.proposal MultiProposal_Correct with
+      resolver = f.m.f.admin; roles = FT.factoryRoles f.m.factory
+      replacementResult = Winner 2; replacementEvidence = M.proofDoc
+  setTime value.disputeEndsAt
+  submitMustFail a.operator do exerciseCmd f.proposal MultiProposal_Finalize
+
+test_the_multi_window_closes_for_disputes : Script ()
+test_the_multi_window_closes_for_disputes = script do
+  f <- setupWith (Winner 1)
+  let a = FT.asset f.m.f
+  Some value <- queryContractId a.operator f.proposal
+  setTime value.disputeEndsAt
+  submitMustFail (actAs a.alice <> readAs (observers f)) do openAs f a.alice f.balance f.lot
+
+test_multi_uphold_forfeits_the_bond : Script ()
+test_multi_uphold_forfeits_the_bond = script do
+  f <- setupWith (Winner 1)
+  let a = FT.asset f.m.f
+  opened <- openDispute f
+  let refused admin scopeRoles ruling = submitMustFail (actAs admin <> readAs (observers f)) do
+        ruleCmd f admin scopeRoles opened.dispute ruling
+  -- A factory admin, a non-admin, or a ruler without the factory's roles.
+  refused f.insider (factoryScope f) MultiUphold
+  refused a.bob (factoryScope f) MultiUphold
+  refused f.ruler None MultiUphold
+  refused f.ruler (Some (toInterfaceContractId @Roles.ProtocolRoles f.protocol)) MultiUphold
+  -- An overturn names a valid outcome other than the proposed one.
+  forA_ [1, 4, -1] (\index -> refused f.ruler (factoryScope f) (MultiOverturn index))
+  final <- rule f opened.dispute MultiUphold
+  result <- loadFinal f final
+  finalMultiResult result === Winner 1
+  record <- recordOf result
+  record.disputer === a.alice
+  record.ruledBy === Some f.ruler
+  record.ruling === Some MultiUphold
+  record.result === Winner 1
+  record.winnerIndex === Some 1
+  record.bondRefunded === False
+  record.clubPenaltyDue === False
+  forfeits <- query @BondForfeit f.treasury
+  case forfeits of
+    [(_, forfeit)] -> forfeit.amount === 1.0
+    _ -> abort "Expected one forfeited bond"
+  (bound, paid) <- settleAndRedeem f final opened.balance
+  bound === Winner 1
+  paid === 3.0
+
+test_multi_overturn_refunds_the_bond_and_changes_the_result : Script ()
+test_multi_overturn_refunds_the_bond_and_changes_the_result = script do
+  f <- setupWith (Winner 1)
+  let a = FT.asset f.m.f
+  before <- walletOf f a.alice
+  opened <- openDispute f
+  -- Admins can still rule during the extension.
+  Some disputed <- queryContractId a.operator opened.dispute
+  setTime disputed.ruleBy
+  final <- rule f opened.dispute (MultiOverturn 2)
+  result <- loadFinal f final
+  finalMultiResult result === Winner 2
+  result.proposal.result === Winner 1
+  record <- recordOf result
+  record.winnerIndex === Some 2
+  record.bondRefunded === True
+  record.clubPenaltyDue === True
+  after <- walletOf f a.alice
+  after - before === 1.0
+  forfeits <- query @BondForfeit f.treasury
+  assert (null forfeits)
+  (bound, paid) <- settleAndRedeem f final opened.balance
+  bound === Winner 2
+  paid === 3.0
+
+test_multi_rule_invalid_refunds_the_bond : Script ()
+test_multi_rule_invalid_refunds_the_bond = script do
+  f <- setupWith (Winner 1)
+  opened <- openDispute f
+  final <- rule f opened.dispute MultiRuleInvalid
+  result <- loadFinal f final
+  finalMultiResult result === InvalidResult
+  record <- recordOf result
+  record.winnerIndex === None
+  record.bondRefunded === True
+  record.clubPenaltyDue === True
+  -- Twelve contracts at a quarter each.
+  (bound, paid) <- settleAndRedeem f final opened.balance
+  bound === InvalidResult
+  paid === 3.0
+
+test_an_invalid_multi_proposal_can_be_overturned_to_a_winner : Script ()
+test_an_invalid_multi_proposal_can_be_overturned_to_a_winner = script do
+  f <- setupWith InvalidResult
+  opened <- openDispute f
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do
+    ruleCmd f f.ruler (factoryScope f) opened.dispute (MultiOverturn 4)
+  final <- rule f opened.dispute (MultiOverturn 0)
+  result <- loadFinal f final
+  result.proposal.winnerIndex === None
+  finalMultiResult result === Winner 0
+  (bound, _) <- settleAndRedeem f final opened.balance
+  bound === Winner 0
+
+test_an_unruled_multi_dispute_expires_invalid : Script ()
+test_an_unruled_multi_dispute_expires_invalid = script do
+  f <- setupWith (Winner 1)
+  let a = FT.asset f.m.f
+  opened <- openDispute f
+  Some disputed <- queryContractId a.operator opened.dispute
+  disputed.ruleBy === addRelTime disputed.openedAt (hours 24)
+  disputed.expiresAt === addRelTime disputed.ruleBy (hours 24)
+  setTime (addRelTime disputed.expiresAt (seconds (-1)))
+  submitMustFail (actAs a.alice <> readAs (observers f)) do
+    exerciseCmd opened.dispute DisputedMultiProposal_Expire with actor = a.alice
+  setTime disputed.expiresAt
+  -- After the extension nobody rules, and only a party to it expires it.
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do
+    ruleCmd f f.ruler (factoryScope f) opened.dispute MultiUphold
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do
+    exerciseCmd opened.dispute DisputedMultiProposal_Expire with actor = f.ruler
+  final <- submit (actAs a.alice <> readAs (observers f)) do
+    exerciseCmd opened.dispute DisputedMultiProposal_Expire with actor = a.alice
+  result <- loadFinal f final
+  finalMultiResult result === InvalidResult
+  record <- recordOf result
+  record.ruledBy === None
+  record.ruling === None
+  record.winnerIndex === None
+  record.bondRefunded === False
+  record.clubPenaltyDue === False
+  forfeits <- query @BondForfeit f.treasury
+  length forfeits === 1
+  (bound, _) <- settleAndRedeem f final opened.balance
+  bound === InvalidResult
+
+test_forged_multi_dispute_records_are_rejected : Script ()
+test_forged_multi_dispute_records_are_rejected = script do
+  f <- setupWith (Winner 1)
+  let a = FT.asset f.m.f
+  opened <- openDispute f
+  final <- rule f opened.dispute (MultiOverturn 2)
+  result <- loadFinal f final
+  record <- recordOf result
+  forA_
+    [ (record with winnerIndex = Some 3)
+    , (record with result = Winner 4; winnerIndex = Some 4)
+    , (record with openedAt = result.proposal.disputeEndsAt)
+    ] (\bad -> submitMustFail [a.operator, result.proposal.creator] do
+        createCmd result with dispute = Some bad)

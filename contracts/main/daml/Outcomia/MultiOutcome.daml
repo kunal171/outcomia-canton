@@ -11,6 +11,10 @@
 -- issuing factory's current admins close, propose and correct them, exactly as
 -- for binary factory markets. Binary templates are untouched; outcome IDs are
 -- zero-based indices into the fixed outcome list.
+--
+-- Holders can dispute a proposed result within its window, as for binary
+-- markets: a protocol admin outside the issuing factory upholds it, overturns
+-- it to another outcome or makes it invalid, or it expires as invalid.
 module Outcomia.MultiOutcome where
 
 import DA.List (unique)
@@ -24,9 +28,10 @@ import Splice.Api.Token.TransferInstructionV2 qualified as T
 import Outcomia.Assets (holdingTotal)
 import Outcomia.Binary (EligibilityProof(..))
 import Outcomia.Custody
+import Outcomia.DisputeSettings
 import Outcomia.Holdings (HoldingView(..), MarketHolding)
 import Outcomia.ProtocolRoles qualified as Roles
-import Outcomia.Resolution (ResolutionEvidence, evidenceErrors)
+import Outcomia.Resolution (ResolutionEvidence, evidenceErrors, requireOutsideScope)
 import Outcomia.Types
 import Outcomia.Validation (boundedText, validDigest)
 
@@ -176,16 +181,20 @@ template MultiMarket
 
     -- | A current factory admin proposes a winner or invalid once the earliest
     -- resolution time has passed. Consumes the market, so one proposal exists
-    -- per market and split stops.
+    -- per market and split stops. The proposal gets the factory dispute
+    -- window from the live dispute settings.
     choice Multi_Propose : ContractId MultiProposal
       with
         actor : Party
         roles : ContractId Roles.ProtocolRoles
+        disputes : ContractId DisputeSettings
         result : MultiResult
         evidence : ResolutionEvidence
       controller actor
       do
         Roles.checkAdmin roles key.operator key.protocolName key.scope actor
+        settings <- fetchSettings disputes key.operator key.protocolName
+        let window = windowFor settings True None
         now <- getTime
         assertMsg "Resolution is not open yet" (now >= earliest terms)
         assertMsg "Winner must be one of the market's outcomes" (validResult (length terms.outcomes) result)
@@ -196,6 +205,8 @@ template MultiMarket
           proposedBy = actor; result; winnerIndex = winnerOf result; evidence; proposedAt = now
           finalizableAt = addRelTime now (seconds terms.resolutionDelaySeconds)
           revision = 0
+          disputeWindowSeconds = window
+          disputeEndsAt = addRelTime now (seconds window)
 
 template MultiProposal
   with
@@ -213,13 +224,17 @@ template MultiProposal
     proposedAt : Time
     finalizableAt : Time
     revision : Int
+    -- | Fixed when the result is proposed; a correction restarts it.
+    disputeWindowSeconds : Int
+    -- | Holders can dispute until this time; finalization waits for it.
+    disputeEndsAt : Time
   where
     signatory key.operator, creator
     observer proposedBy
     ensure validMultiProposal this
 
     -- | A current factory admin replaces the result or evidence before the
-    -- review delay ends; the full delay restarts.
+    -- review delay ends; the full delay and the dispute window restart.
     choice MultiProposal_Correct : ContractId MultiProposal
       with
         resolver : Party
@@ -241,24 +256,185 @@ template MultiProposal
           proposedAt = now
           finalizableAt = addRelTime now (seconds terms.resolutionDelaySeconds)
           revision = revision + 1
+          disputeEndsAt = addRelTime now (seconds disputeWindowSeconds)
 
-    -- | The operator records exactly the proposed result after the delay.
+    -- | The operator records exactly the proposed result after the delay and
+    -- the dispute window. A disputed proposal is consumed, so it cannot finalize.
     choice MultiProposal_Finalize : ContractId MultiFinal
       controller key.operator
       do
         now <- getTime
         assertMsg "Resolution review delay has not elapsed" (now >= finalizableAt)
-        create MultiFinal with proposal = this; finalizedAt = now
+        assertMsg "The dispute window is still open" (now >= disputeEndsAt)
+        create MultiFinal with proposal = this; finalizedAt = now; dispute = None
+
+    -- | Inputs: a holder of this market's contracts, the live dispute
+    -- settings, one of its lots, its balance in the market's collateral and
+    -- registry context. Errors: outside the window, settings for another
+    -- protocol, not a holder, a foreign balance or a bond it cannot cover.
+    -- Result: the bond moves to escrow and the proposal becomes a dispute, so
+    -- it can no longer be corrected or finalized. One dispute per market.
+    choice MultiProposal_Dispute : MultiDisputeOpened
+      with
+        disputer : Party
+        settings : ContractId DisputeSettings
+        holding : ContractId MarketHolding
+        balance : ContractId AssetBalance
+        extraArgs : ExtraArgs
+      controller disputer
+      do
+        current <- fetchSettings settings key.operator key.protocolName
+        now <- getTime
+        assertMsg "The dispute window is closed" (proposedAt <= now && now < disputeEndsAt)
+        requireHolder holding key current.vault disputer
+        account <- fetch balance
+        assertMsg "Bond balance does not match the disputer, vault or collateral"
+          (account.owner == disputer && account.operator == key.operator &&
+           account.vault == current.vault && account.protocolName == key.protocolName &&
+           account.instrument == terms.collateral)
+        let bondAmount = intToDecimal current.bondUnits
+        (nextBalance, bond) <- exercise balance AssetBalance_LockBond with
+          amount = bondAmount; purpose = "dispute"; extraArgs
+        let ruleBy = addRelTime now (seconds current.rulingSeconds)
+        dispute <- create DisputedMultiProposal with
+          proposal = this; disputer; bond; bondAmount; treasury = current.treasury
+          openedAt = now; ruleBy
+          expiresAt = addRelTime ruleBy (seconds current.extensionSeconds)
+        pure MultiDisputeOpened with dispute; balance = nextBalance
+
+data MultiDisputeOpened = MultiDisputeOpened with
+    dispute : ContractId DisputedMultiProposal
+    balance : ContractId AssetBalance
+  deriving (Eq, Show)
+
+-- | An admin's ruling on a disputed result. An overturn names a valid
+-- outcome other than the proposed result; MultiRuleInvalid makes the market
+-- invalid.
+data MultiRuling = MultiUphold | MultiOverturn Int | MultiRuleInvalid
+  deriving (Eq, Show)
+
+-- | How a dispute ended: `ruledBy` and `ruling` are None when it expired.
+data MultiDisputeRecord = MultiDisputeRecord with
+    disputer : Party
+    openedAt : Time
+    ruledBy : Optional Party
+    ruling : Optional MultiRuling
+    result : MultiResult
+    -- | Mirrors `result`, as on the proposal.
+    winnerIndex : Optional Int
+    -- | Whether the bond was refunded; otherwise the treasury can claim it.
+    bondRefunded : Bool
+    -- | The result was overturned or made invalid. Multi-outcome markets are
+    -- factory (club) markets; penalties are not collected yet, the flag
+    -- records that one is due.
+    clubPenaltyDue : Bool
+  deriving (Eq, Show)
+
+-- | A disputed proposal: finalization and redemption wait for an admin
+-- ruling or for the dispute to expire.
+template DisputedMultiProposal
+  with
+    proposal : MultiProposal
+    disputer : Party
+    bond : ContractId BondEscrow
+    bondAmount : Decimal
+    treasury : Party
+    openedAt : Time
+    -- | Admins rule before this time...
+    ruleBy : Time
+    -- | ...or within the extension that ends here; then anyone can expire it.
+    expiresAt : Time
+  where
+    signatory proposal.key.operator, proposal.creator
+    observer disputer, proposal.proposedBy
+    ensure validMultiProposal proposal && proposal.proposedAt <= openedAt &&
+      openedAt < proposal.disputeEndsAt && openedAt <= ruleBy && ruleBy <= expiresAt &&
+      bondAmount > 0.0
+
+    -- | Inputs: a protocol admin, the protocol's roles, the issuing factory's
+    -- roles, the ruling and registry context. Errors: the period ended, a
+    -- non-admin, an admin with a conflict (the creator, the proposer, the
+    -- disputer or an admin of the issuing factory) or an overturn to the
+    -- proposed result or to an unknown outcome. Result: the final record.
+    -- Uphold forfeits the bond to the treasury; the other rulings refund it.
+    -- As for binary markets, the ruler's own positions are not checked.
+    choice DisputedMultiProposal_Rule : ContractId MultiFinal
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        scopeRoles : Optional (ContractId Roles.ProtocolRoles)
+        ruling : MultiRuling
+        extraArgs : ExtraArgs
+      controller admin
+      do
+        let marketKey = proposal.key
+        Roles.checkAdmin roles marketKey.operator marketKey.protocolName None admin
+        now <- getTime
+        assertMsg "The ruling period has ended" (now < expiresAt)
+        assertMsg "This admin cannot rule on this market"
+          (admin /= proposal.creator && admin /= proposal.proposedBy && admin /= disputer)
+        requireOutsideScope marketKey scopeRoles admin
+        result <- case ruling of
+          MultiUphold -> pure proposal.result
+          MultiOverturn index -> do
+            let replacement = Winner index
+            assertMsg "Overturn must name a valid outcome other than the proposed result"
+              (validResult (length proposal.terms.outcomes) replacement &&
+               replacement /= proposal.result)
+            pure replacement
+          MultiRuleInvalid -> pure InvalidResult
+        let refunded = ruling /= MultiUphold
+        if refunded then do
+          _ <- exercise bond BondEscrow_Refund with extraArgs
+          pure ()
+        else do
+          _ <- exercise bond BondEscrow_Forfeit with beneficiary = treasury
+          pure ()
+        create MultiFinal with
+          proposal; finalizedAt = now
+          dispute = Some MultiDisputeRecord with
+            disputer; openedAt; ruledBy = Some admin; ruling = Some ruling; result
+            winnerIndex = winnerOf result; bondRefunded = refunded; clubPenaltyDue = refunded
+
+    -- | Inputs: any stakeholder. Errors: before the extension ends. Result:
+    -- the market becomes invalid and the treasury can claim the bond. No club
+    -- penalty is due.
+    choice DisputedMultiProposal_Expire : ContractId MultiFinal
+      with
+        actor : Party
+      controller actor
+      do
+        assertMsg "Only a party to this dispute can expire it"
+          (actor `elem` (signatory this ++ observer this))
+        now <- getTime
+        assertMsg "The ruling period has not ended" (now >= expiresAt)
+        _ <- exercise bond BondEscrow_Forfeit with beneficiary = treasury
+        create MultiFinal with
+          proposal; finalizedAt = now
+          dispute = Some MultiDisputeRecord with
+            disputer; openedAt; ruledBy = None; ruling = None; result = InvalidResult
+            winnerIndex = None; bondRefunded = False; clubPenaltyDue = False
 
 -- | The final, unchangeable result.
 template MultiFinal
   with
     proposal : MultiProposal
     finalizedAt : Time
+    -- | Set when the proposal was disputed; its result is then final.
+    dispute : Optional MultiDisputeRecord
   where
     signatory proposal.key.operator, proposal.creator
-    observer proposal.proposedBy
-    ensure validMultiProposal proposal && finalizedAt >= proposal.finalizableAt
+    observer proposal.proposedBy, optional [] (\d -> [d.disputer]) dispute
+    ensure validMultiProposal proposal && case dispute of
+      None -> finalizedAt >= proposal.finalizableAt && finalizedAt >= proposal.disputeEndsAt
+      Some record -> finalizedAt >= record.openedAt && record.openedAt >= proposal.proposedAt &&
+        record.openedAt < proposal.disputeEndsAt &&
+        validResult (length proposal.terms.outcomes) record.result &&
+        record.winnerIndex == winnerOf record.result
+
+-- | The final result: the proposal's, unless a dispute changed it.
+finalMultiResult : MultiFinal -> MultiResult
+finalMultiResult final = optional final.proposal.result (\d -> d.result) final.dispute
 
 validMultiProposal : MultiProposal -> Bool
 validMultiProposal p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &&
@@ -267,7 +443,9 @@ validMultiProposal p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &
   earliest p.terms <= p.proposedAt &&
   validResult (length p.terms.outcomes) p.result && p.winnerIndex == winnerOf p.result &&
   null (evidenceErrors p.evidence) && p.revision >= 0 &&
-  p.finalizableAt == addRelTime p.proposedAt (seconds p.terms.resolutionDelaySeconds)
+  p.finalizableAt == addRelTime p.proposedAt (seconds p.terms.resolutionDelaySeconds) &&
+  minDisputeWindowSeconds <= p.disputeWindowSeconds && p.disputeWindowSeconds <= maxDisputeSeconds &&
+  p.disputeEndsAt == addRelTime p.proposedAt (seconds p.disputeWindowSeconds)
 
 -- | A holder's contracts in one market: one count per outcome.
 template MultiLot
@@ -339,7 +517,7 @@ template MultiReserve
         assertMsg "Reserve backing does not equal complete sets" (actual == intToDecimal completeSets)
         create MultiSettledReserve with
           key; vault; creator; terms; createdAt; factory; assetDecimals; resolution
-          result = final.proposal.result
+          result = finalMultiResult final
           outstanding = map (const completeSets) terms.outcomes
           remainingCollateral = intToDecimal completeSets; cash
 
