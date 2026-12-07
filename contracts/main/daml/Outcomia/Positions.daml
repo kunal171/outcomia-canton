@@ -17,6 +17,7 @@ import Outcomia.Assets
 import Outcomia.Binary
 import Canton.MarketFactory qualified as MF
 import Outcomia.Custody
+import Outcomia.Holdings (HoldingView(..), MarketHolding)
 import Outcomia.Types
 import Outcomia.Validation (boundedText, termsErrors)
 
@@ -89,6 +90,11 @@ template PositionLot
     observer key.operator
     ensure vault /= key.operator && owner /= vault && key.marketId > 0 &&
       boundedText 64 key.protocolName && yes >= 0 && no >= 0 && (yes > 0 || no > 0)
+
+    interface instance MarketHolding for PositionLot where
+      view = HoldingView with
+        operator = key.operator; protocolName = key.protocolName; marketId = key.marketId
+        scope = key.scope; vault; owner; contracts = yes + no
 
 data SplitResult = SplitResult with
     reserve : ContractId MarketReserve

@@ -24,6 +24,7 @@ import Splice.Api.Token.TransferInstructionV2 qualified as T
 import Outcomia.Assets (holdingTotal)
 import Outcomia.Binary (EligibilityProof(..))
 import Outcomia.Custody
+import Outcomia.Holdings (HoldingView(..), MarketHolding)
 import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Resolution (ResolutionEvidence, evidenceErrors)
 import Outcomia.Types
@@ -282,6 +283,11 @@ template MultiLot
       boundedText 64 key.protocolName &&
       length counts >= 2 && length counts <= maxOutcomeCount &&
       all (>= 0) counts && any (> 0) counts
+
+    interface instance MarketHolding for MultiLot where
+      view = HoldingView with
+        operator = key.operator; protocolName = key.protocolName; marketId = key.marketId
+        scope = key.scope; vault; owner; contracts = sum counts
 
 data MultiSplitResult = MultiSplitResult with
     reserve : ContractId MultiReserve

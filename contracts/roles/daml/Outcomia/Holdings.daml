@@ -1,0 +1,22 @@
+-- | Read-only view of a party's contracts in one market. Binary `PositionLot`
+-- and multi-outcome `MultiLot` implement it, so a dispute can check that its
+-- disputer holds the market without importing every lot type. A view is
+-- self-reported: callers also check that the vault signed the lot.
+module Outcomia.Holdings where
+
+import Canton.MarketFactory (FactoryRef)
+
+data HoldingView = HoldingView with
+    operator : Party
+    protocolName : Text
+    marketId : Int
+    -- | `None` for protocol-root markets, `Some ref` for factory markets.
+    scope : Optional FactoryRef
+    vault : Party
+    owner : Party
+    -- | Contracts held, all outcomes together.
+    contracts : Int
+  deriving (Eq, Show)
+
+interface MarketHolding where
+  viewtype HoldingView
