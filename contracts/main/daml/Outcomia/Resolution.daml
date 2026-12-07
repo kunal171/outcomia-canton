@@ -17,6 +17,7 @@ import Outcomia.Live (LiveAuthority, checkLive, liveSeconds)
 import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Types
 import Canton.MarketFactory (FactoryRef)
+import Canton.MarketFactory qualified as MF
 import Outcomia.Validation (boundedText, validDigest, termsErrors)
 
 -- | Invalid is distinct from NO. Its redemption formula must be specified and
@@ -51,10 +52,16 @@ template ResolutionProposal
     disputeEndsAt : Time
     -- | The market's live fixture, copied when the result is proposed.
     live : Optional LiveFixture
+    -- | The market's eligibility policy, copied when the result is proposed,
+    -- so the standard 'MF.Market' view still shows it.
+    access : Optional MF.PolicyRef
   where
     signatory key.operator, creator
     observer proposedBy, fallbackObservers terms
     ensure validProposal this
+
+    interface instance MF.Market for ResolutionProposal where
+      view = recordView MF.ResolutionPending this
 
     -- | Live markets: an admin or live operator corrects the result (a goal
     -- ruled out by VAR) before or after the close time, until it can be
@@ -211,6 +218,9 @@ template DisputedProposal
       openedAt < proposal.disputeEndsAt && openedAt <= ruleBy && ruleBy <= expiresAt &&
       bondAmount > 0.0
 
+    interface instance MF.Market for DisputedProposal where
+      view = recordView MF.ResolutionPending proposal
+
     -- | Inputs: a protocol admin, the protocol's roles, for factory markets
     -- the issuing factory's roles, the ruling and registry context.
     -- Errors: the period ended, a non-admin, an admin with a conflict (the
@@ -319,6 +329,19 @@ template FinalResolution
         Some record -> finalizedAt >= record.openedAt && record.openedAt >= proposal.proposedAt
       Some admin -> validVoid proposal && proposal.proposedBy == admin && dispute == None &&
         finalizedAt == proposal.proposedAt
+
+    interface instance MF.Market for FinalResolution where
+      view = recordView MF.Resolved proposal
+
+-- | The standard view of a result record (proposal, dispute or final
+-- result): the market as its own view showed it, with the given status
+-- (ResolutionPending until the result is final, then Resolved).
+recordView : MF.MarketStatus -> ResolutionProposal -> MF.MarketView
+recordView status proposal = MF.MarketView with
+  ref = marketRef proposal.key
+  creator = proposal.creator; question = proposal.terms.question; outcomes = ["YES", "NO"]
+  closeAt = proposal.terms.closeAt; status
+  access = optional MF.Public MF.Restricted proposal.access
 
 -- | The final outcome: the proposal's, unless a dispute changed it.
 finalOutcome : FinalResolution -> ResolutionOutcome

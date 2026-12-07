@@ -25,6 +25,12 @@ never changes when an implementation upgrades.
   | `Market` | A view indexers read |
   | `EligibilityPolicy` | `EligibilityPolicy_Check` on entry actions (place, split, fill, create market). Its pure `excludes` method lets the operator clear orders of parties who lost access. |
 
+  A result consumes the market, so proposals, disputes and final results
+  (binary and multi-outcome) also implement `Market`: same reference, creator,
+  question, outcomes, cutoff and access. Proposals and disputes report
+  `ResolutionPending`; final results report `Resolved`. Each market has
+  exactly one `Market` contract for its whole life.
+
 - **Access:**
   - **Rules:** a market is `Public` or `Restricted policyRef`. Exits (cancel, merge,
     withdraw, redeem) never consult eligibility.

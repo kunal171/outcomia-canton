@@ -1,0 +1,249 @@
+-- | Result records stay visible through the market-factory standard: every
+-- proposal, dispute and final result implements 'MF.Market' with the market's
+-- own view (reference, creator, question, outcomes, cutoff and access) with
+-- status ResolutionPending (proposals and disputes) or Resolved (final
+-- results), and exactly one 'MF.Market' contract exists per market at each
+-- stage.
+module Outcomia.MarketRecordsTest where
+
+import Canton.MarketFactory qualified as MF
+import DA.Assert ((===))
+import DA.Time (addRelTime, hours)
+import Daml.Script
+import Splice.Api.Token.HoldingV2 qualified as H
+import Outcomia.AssetTransferTest qualified as A
+import Outcomia.Binary
+import Outcomia.Custody (AssetBalance)
+import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeSettings
+import Outcomia.DisputeTest qualified as D
+import Outcomia.EligibilityTest qualified as E
+import Outcomia.Factory
+import Outcomia.FactoryTest qualified as FT
+import Outcomia.Holdings (MarketHolding)
+import Outcomia.LifecycleTest qualified as L
+import Outcomia.MultiOutcome
+import Outcomia.MultiOutcomeTest qualified as M
+import Outcomia.Positions (PositionLot(..))
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Resolution
+import Outcomia.ResolutionTest qualified as R
+
+-- | Inputs: the expected status, a reader, the market's view before its
+-- result and the current record. Checks that the record's view is the
+-- market's with that status,
+-- both as the ledger computes it and from the record's payload, and that it
+-- is the only 'MF.Market' contract with that reference.
+recordAs : (Template t, HasEnsure t, HasToInterface t MF.Market) => MF.MarketStatus -> Party -> MF.MarketView -> ContractId t -> Script ()
+recordAs status reader market record = do
+  let cid = toInterfaceContractId @MF.Market record
+      expected = market with status
+  found <- queryInterfaceContractId reader cid
+  found === Some expected
+  payload <- queryContractId reader record
+  fmap (\value -> view (toInterface @MF.Market value)) payload === Some expected
+  onlyMarket reader market.ref cid
+
+-- | Inputs: a reader, a market reference and a contract. Checks that it is
+-- the only 'MF.Market' contract the reader sees with that reference. A
+-- contract whose view fails counts as a match, so it fails the check.
+onlyMarket : Party -> MF.MarketRef -> ContractId MF.Market -> Script ()
+onlyMarket reader ref cid = do
+  markets <- queryInterface @MF.Market reader
+  [c | (c, v) <- markets, optional True (\value -> value.ref == ref) v] === [cid]
+
+-- | Inputs: a reader and a market. Result: its view, checked to be the only
+-- 'MF.Market' contract with its reference.
+marketView : Party -> ContractId MF.Market -> Script MF.MarketView
+marketView reader cid = do
+  found <- queryInterfaceContractId reader cid
+  value <- case found of
+    Some value -> pure value
+    None -> abort "Expected the market's view"
+  onlyMarket reader value.ref cid
+  pure value
+
+-- | A factory market restricted to an invite list of Alice, with a protocol
+-- admin outside the factory to rule and Alice's 5 units for a bond.
+data Restricted = Restricted with
+    f : FT.Fixture
+    policy : MF.PolicyRef
+    created : MF.MarketCreated
+    protocol : ContractId Protocol
+    settings : ContractId DisputeSettings
+    ruler : Party
+    balance : ContractId AssetBalance
+  deriving (Eq, Show)
+
+restricted : (A.Fixture -> MF.MarketTerms) -> Script Restricted
+restricted termsOf = script do
+  f <- FT.setup
+  let a = FT.asset f
+  ruler <- allocatePartyByHint (PartyIdHint "RecordRuler")
+  protocol <- submit a.operator do
+    exerciseCmd a.protocol Protocol_SetAdmins with replacementAdmins = [a.operator, ruler]
+  settings <- submit a.operator do
+    createCmd DisputeSettings with
+      operator = a.operator; protocolName = "outcomia"; vault = f.custody.vault
+      publicWindowSeconds = 900; factoryWindowSeconds = 3600; bondUnits = 1
+      rulingSeconds = 86400; extensionSeconds = 0; treasury = a.operator
+      readers = [a.alice, f.admin, f.secondAdmin, ruler]
+  funded <- C.deposit f.custody f.custody.balance 5.0 [toInterfaceContractId @H.Holding a.input]
+  (factory, list) <- submit (actAs f.admin <> readAs (E.everyone f)) do
+    exerciseCmd f.factory OutcomiaFactory_CreateInviteList with manager = f.admin; parties = [a.alice]
+  found <- queryContractId a.operator list
+  policy <- case found of
+    Some value -> pure value.ref
+    None -> abort "Expected the invite list"
+  created <- submit (actAs f.admin <> readAs (E.everyone f)) do
+    exerciseCmd (toInterfaceContractId @MF.MarketFactory factory) MF.MarketFactory_Create with
+      creator = f.admin; terms = termsOf a; access = MF.Restricted policy; proof = None
+  -- Proposals open once the earliest resolution time has passed.
+  setTime (addRelTime a.now (hours 49))
+  pure Restricted with f; policy; created; protocol; settings; ruler; balance = funded.balance
+
+-- | Readers for disputes and rulings.
+ledgerReaders : FT.Fixture -> [Party]
+ledgerReaders f = let a = FT.asset f in [a.operator, a.issuer, f.custody.vault]
+
+-- | The funded protocol-root market of 'D.funded', its view before the
+-- result, and the creator's YES proposal at the cutoff, already checked.
+data Root = Root with
+    f : D.Fixture
+    market : MF.MarketView
+  deriving (Eq, Show)
+
+rootProposal : Script Root
+rootProposal = script do
+  u <- D.funded
+  let p = u.fees.ledger.orders.positions
+      a = p.custody.asset
+  market <- marketView a.operator (toInterfaceContractId p.market)
+  binary <- L.marketFor a.operator p.market
+  setTime binary.terms.closeAt
+  proposal <- submit a.operator do
+    exerciseCmd p.market Binary_ProposeResolution with
+      disputes = u.settings; protocol = u.protocol; outcome = YesWins; evidence = R.validEvidence
+  recordAs MF.ResolutionPending a.operator market proposal
+  pure Root with
+    market
+    f = D.Fixture with
+      fees = u.fees; protocol = u.protocol; settings = u.settings; ruler = u.ruler
+      treasury = u.treasury; aliceBalance = u.aliceBalance; bobBalance = u.bobBalance
+      alicePosition = u.alicePosition; bobPosition = u.bobPosition; proposal
+
+-- | A protocol-root market: the proposal, the dispute and the upheld result
+-- all show the market's view: pending, then resolved.
+test_binary_root_records_keep_the_market_view : Script ()
+test_binary_root_records_keep_the_market_view = script do
+  r <- rootProposal
+  let f = r.f
+      a = (D.custody f).asset
+  r.market.ref.factory.factoryId === "protocol"
+  r.market.status === MF.Open
+  r.market.access === MF.Public
+  opened <- D.openDispute f a.alice f.aliceBalance f.alicePosition
+  recordAs MF.ResolutionPending a.operator r.market opened.dispute
+  final <- D.rule f f.ruler opened.dispute Uphold
+  recordAs MF.Resolved a.operator r.market final
+
+-- | An undisputed protocol-root result keeps the market's view.
+test_undisputed_binary_result_keeps_the_market_view : Script ()
+test_undisputed_binary_result_keeps_the_market_view = script do
+  r <- rootProposal
+  let operator = (D.custody r.f).asset.operator
+  proposal <- R.loadProposal operator r.f.proposal
+  setTime proposal.disputeEndsAt
+  final <- submit operator do exerciseCmd r.f.proposal ResolutionProposal_Finalize
+  recordAs MF.Resolved operator r.market final
+
+-- | A corrected, undisputed multi-outcome result shows the market's view at
+-- every stage: pending, then resolved.
+test_corrected_multi_result_keeps_the_market_view : Script ()
+test_corrected_multi_result_keeps_the_market_view = script do
+  m <- M.open
+  let a = FT.asset m.f
+      roles = FT.factoryRoles m.factory
+  market <- marketView a.operator (toInterfaceContractId m.market)
+  market.outcomes === ["Red", "Blue", "Green", "Gold"]
+  setTime (addRelTime a.now (hours 25))
+  first <- submit (actAs m.f.secondAdmin <> readAs a.operator) do
+    exerciseCmd m.market Multi_Propose with
+      actor = m.f.secondAdmin; roles; disputes = m.disputes; result = Winner 1; evidence = M.proofDoc
+  recordAs MF.ResolutionPending a.operator market first
+  corrected <- submit (actAs m.f.admin <> readAs [a.operator, m.f.secondAdmin]) do
+    exerciseCmd first MultiProposal_Correct with
+      resolver = m.f.admin; roles; replacementResult = Winner 2; replacementEvidence = M.proofDoc
+  recordAs MF.ResolutionPending a.operator market corrected
+  setTime (addRelTime a.now (hours 27))
+  multiFinal <- submit a.operator do exerciseCmd corrected MultiProposal_Finalize
+  recordAs MF.Resolved a.operator market multiFinal
+
+-- | A restricted binary factory market keeps its factory reference and its
+-- policy through the proposal, the dispute and the ruling.
+test_binary_factory_records_keep_the_market_view : Script ()
+test_binary_factory_records_keep_the_market_view = script do
+  r <- restricted FT.standardTerms
+  let f = r.f
+      a = FT.asset f
+      current = fromInterfaceContractId @OutcomiaMarketFactory r.created.factory
+  market <- marketView a.operator r.created.market
+  market.ref === r.created.ref
+  market.ref.factory === f.ref
+  market.access === MF.Restricted r.policy
+  proposal <- submit (actAs f.secondAdmin <> readAs a.operator) do
+    exerciseCmd (fromInterfaceContractId @BinaryMarket r.created.market) Binary_FactoryPropose with
+      actor = f.secondAdmin; roles = FT.factoryRoles current; disputes = r.settings
+      outcome = YesWins; evidence = R.validEvidence
+  recordAs MF.ResolutionPending a.operator market proposal
+  pending <- R.loadProposal a.operator proposal
+  -- Test-only lot: trusted signers create Alice's single YES contract.
+  lot <- submit [f.custody.vault, a.alice] do
+    createCmd PositionLot with key = pending.key; vault = f.custody.vault; owner = a.alice; yes = 1; no = 0
+  opened <- submit (actAs a.alice <> readAs [a.operator, a.issuer]) do
+    exerciseCmd proposal ResolutionProposal_Dispute with
+      disputer = a.alice; settings = r.settings; holding = toInterfaceContractId @MarketHolding lot
+      balance = r.balance; extraArgs = C.registryContext
+  recordAs MF.ResolutionPending a.operator market opened.dispute
+  final <- submit (actAs r.ruler <> readAs (ledgerReaders f)) do
+    exerciseCmd opened.dispute DisputedProposal_Rule with
+      admin = r.ruler; roles = toInterfaceContractId @Roles.ProtocolRoles r.protocol
+      scopeRoles = Some (FT.factoryRoles current); ruling = RuleInvalid
+      extraArgs = C.registryContext
+  recordAs MF.Resolved a.operator market final
+
+-- | A restricted multi-outcome market keeps its outcomes and its policy
+-- through the proposal, the dispute and the ruling.
+test_multi_records_keep_the_market_view : Script ()
+test_multi_records_keep_the_market_view = script do
+  r <- restricted M.fourTerms
+  let f = r.f
+      a = FT.asset f
+      current = fromInterfaceContractId @OutcomiaMarketFactory r.created.factory
+  market <- marketView a.operator r.created.market
+  market.ref === r.created.ref
+  market.outcomes === ["Red", "Blue", "Green", "Gold"]
+  market.access === MF.Restricted r.policy
+  proposal <- submit (actAs f.secondAdmin <> readAs a.operator) do
+    exerciseCmd (fromInterfaceContractId @MultiMarket r.created.market) Multi_Propose with
+      actor = f.secondAdmin; roles = FT.factoryRoles current; disputes = r.settings
+      result = Winner 1; evidence = M.proofDoc
+  recordAs MF.ResolutionPending a.operator market proposal
+  found <- queryContractId a.operator proposal
+  key <- case found of
+    Some value -> pure value.key
+    None -> abort "Expected the proposal"
+  -- Test-only lot: trusted signers create Alice's single Blue contract.
+  lot <- submit [f.custody.vault, a.alice] do
+    createCmd MultiLot with key; vault = f.custody.vault; owner = a.alice; counts = [0, 1, 0, 0]
+  opened <- submit (actAs a.alice <> readAs [a.operator, a.issuer]) do
+    exerciseCmd proposal MultiProposal_Dispute with
+      disputer = a.alice; settings = r.settings; holding = toInterfaceContractId @MarketHolding lot
+      balance = r.balance; extraArgs = C.registryContext
+  recordAs MF.ResolutionPending a.operator market opened.dispute
+  final <- submit (actAs r.ruler <> readAs (ledgerReaders f)) do
+    exerciseCmd opened.dispute DisputedMultiProposal_Rule with
+      admin = r.ruler; roles = toInterfaceContractId @Roles.ProtocolRoles r.protocol
+      scopeRoles = Some (FT.factoryRoles current); ruling = MultiRuleInvalid
+      extraArgs = C.registryContext
+  recordAs MF.Resolved a.operator market final
