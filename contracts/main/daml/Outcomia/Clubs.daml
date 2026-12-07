@@ -14,7 +14,7 @@
 -- contend with each other. Exits from positions never consult clubs.
 --
 -- Platform rules (docs/clubs.md, "Rules and listings"): a club is
--- public or private, fixed at creation; each type has a member cap, every
+-- public or private, and its owner may switch; each type has a member cap, every
 -- club an admin cap, and a wallet may own a limited number of clubs. The
 -- registry counts owned clubs, so creation and ownership transfer go through
 -- it. Only public clubs may carry a listing; a protocol admin verifies it
@@ -516,6 +516,28 @@ template Club
         let terms = ClubListing with
               visibility; topic; description; verifiedBy = None; updatedAt = now
         create this with listing = Some terms
+
+    -- | The owner switches the club between private and public (Solana's
+    -- `set_club_kind`); the member cap follows the registry's current rules.
+    -- Becoming private needs at most the private cap and drops the listing
+    -- and pending join requests. Canton clubs hold no security deposit, so
+    -- nothing is paid or refunded.
+    choice Club_SetKind : ContractId Club
+      with
+        registry : ContractId ClubRegistry
+        replacementKind : ClubKind
+      controller owner
+      do
+        assertMsg "The club already has this type" (replacementKind /= kind)
+        current <- fetch registry
+        assertMsg "That registry belongs to another deployment"
+          (current.operator == operator && current.protocolName == ref.namespace)
+        let cap = memberCapFor current.rules replacementKind
+        case replacementKind of
+          PrivateClub -> do
+            assertMsg "The club has more members than a private club allows" (length members <= cap)
+            create this with kind = replacementKind; memberCap = cap; listing = None; requests = []
+          PublicClub -> create this with kind = replacementKind; memberCap = cap
 
     -- | The owner removes the listing; pending requests stay until they are
     -- handled or expire.
