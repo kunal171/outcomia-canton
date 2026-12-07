@@ -119,6 +119,9 @@ authorization, so a ruling can't send it directly.
 - Canton keeps no record of former factory admins, so an admin who left in the
   last 90 days is not excluded.
 - Refunds go to the disputer's wallet, not back to its balance.
+- Markets from a public (non-club) factory count as factory markets: they get
+  the factory window and can set `clubPenaltyDue`. On Solana, public markets
+  get the 3-day window.
 
 ### Multi-outcome disputes
 
