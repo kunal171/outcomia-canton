@@ -181,6 +181,27 @@ template AssetBalance
         next <- create this with available = nextAvailable; cash = accountCash
         pure BackingPartition with balance = next; otherCash = reserveCash
 
+    -- | Inputs: bond amount, its purpose and registry context. Needs the owner
+    -- and the operator, so it runs only inside an operator-checked flow such as
+    -- opening a dispute. Result: the successor balance and an escrow holding
+    -- exactly the amount, which only the operator releases.
+    nonconsuming choice AssetBalance_LockBond : (ContractId AssetBalance, ContractId BondEscrow)
+      with
+        amount : Decimal
+        purpose : Text
+        extraArgs : ExtraArgs
+      controller owner, operator
+      do
+        assertMsg "Bond must be positive and covered" (amount > 0.0 && amount <= available)
+        moved <- exercise self AssetBalance_Repartition with
+          otherCash = None; otherAmount = 0.0; delta = negate amount; extraArgs
+        cash <- case moved.otherCash of
+          Some cid -> pure cid
+          None -> abort "Bond escrow must receive a holding"
+        escrow <- create BondEscrow with
+          operator; vault; protocolName; owner; instrument; factory; amount; cash; purpose
+        pure (moved.balance, escrow)
+
 -- | Input: signed account state. Rejects an inactive, locked, foreign or
 -- incorrectly sized backing holding. Result: no mutation; the fetch binds the
 -- checked holding to the same atomic transaction as its subsequent consumption.
@@ -219,3 +240,87 @@ transferIntent sender receiver amount inputs extraArgs = do
     sender; receiver; amount; inputs; extraArgs
     requestedAt = now
     executeBefore = addRelTime now (seconds 60)
+
+-- | A bond taken from an owner's balance, such as a dispute bond. Exactly
+-- `amount` sits in one vault holding. Only the operator releases it: back to
+-- the owner's wallet, or as a forfeit the beneficiary claims.
+template BondEscrow
+  with
+    operator : Party
+    vault : Party
+    protocolName : Text
+    owner : Party
+    instrument : CollateralInstrument
+    factory : ContractId T.TransferFactory
+    amount : Decimal
+    cash : ContractId H.Holding
+    purpose : Text
+  where
+    signatory vault, owner
+    observer operator
+    ensure operator /= vault && owner /= vault && boundedText 64 protocolName &&
+      amount > 0.0 && boundedText 64 purpose
+
+    -- | Inputs: registry context. Result: the bond in the owner's wallet.
+    choice BondEscrow_Refund : [ContractId H.Holding]
+      with
+        extraArgs : ExtraArgs
+      controller operator
+      do
+        validateBond this
+        intent <- transferIntent vault owner amount [cash] extraArgs
+        result <- transferExact factory instrument intent
+        assertMsg "Bond refund must leave no change" (null result.change)
+        pure result.received
+
+    -- | Inputs: who may claim the bond. Result: a forfeit only that party
+    -- claims; the owner loses the bond. No tokens move yet, because a transfer
+    -- to the beneficiary needs its own authorization.
+    choice BondEscrow_Forfeit : ContractId BondForfeit
+      with
+        beneficiary : Party
+      controller operator
+      do
+        validateBond this
+        assertMsg "The vault cannot receive a forfeited bond" (beneficiary /= vault)
+        create BondForfeit with
+          operator; vault; protocolName; beneficiary; instrument; factory; amount; cash; purpose
+
+-- | A forfeited bond waiting for its beneficiary, such as the treasury.
+template BondForfeit
+  with
+    operator : Party
+    vault : Party
+    protocolName : Text
+    beneficiary : Party
+    instrument : CollateralInstrument
+    factory : ContractId T.TransferFactory
+    amount : Decimal
+    cash : ContractId H.Holding
+    purpose : Text
+  where
+    signatory vault, operator
+    observer beneficiary
+    ensure operator /= vault && beneficiary /= vault && boundedText 64 protocolName &&
+      amount > 0.0 && boundedText 64 purpose
+
+    -- | Inputs: registry context. Result: the bond in the beneficiary's wallet.
+    choice BondForfeit_Claim : [ContractId H.Holding]
+      with
+        extraArgs : ExtraArgs
+      controller beneficiary
+      do
+        total <- holdingTotal (H.InstrumentId instrument.admin instrument.id)
+          (H.Account (Some vault) None "") [cash]
+        assertMsg "Forfeited bond backing is incorrect" (total == amount)
+        intent <- transferIntent vault beneficiary amount [cash] extraArgs
+        result <- transferExact factory instrument intent
+        assertMsg "Bond claim must leave no change" (null result.change)
+        pure result.received
+
+-- | Input: an escrow. Rejects backing that does not equal the bond.
+validateBond : BondEscrow -> Update ()
+validateBond escrow = do
+  total <- holdingTotal (H.InstrumentId escrow.instrument.admin escrow.instrument.id)
+    (H.Account (Some escrow.vault) None "") [escrow.cash]
+  assertMsg "Bond backing is incorrect" (total == escrow.amount)
