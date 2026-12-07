@@ -27,7 +27,8 @@ never changes when an implementation upgrades.
 
   A result consumes the market, so proposals, disputes and final results
   (binary and multi-outcome) also implement `Market`: same reference, creator,
-  question, outcomes, cutoff and access, with status `Closed`. Each market has
+  question, outcomes, cutoff and access. Proposals and disputes report
+  `ResolutionPending`; final results report `Resolved`. Each market has
   exactly one `Market` contract for its whole life.
 
 - **Access:**

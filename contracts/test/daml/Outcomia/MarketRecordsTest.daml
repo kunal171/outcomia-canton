@@ -1,8 +1,9 @@
 -- | Result records stay visible through the market-factory standard: every
 -- proposal, dispute and final result implements 'MF.Market' with the market's
--- own view (reference, creator, question, outcomes, cutoff and access) and
--- status Closed, and exactly one 'MF.Market' contract exists per market at
--- each stage.
+-- own view (reference, creator, question, outcomes, cutoff and access) with
+-- status ResolutionPending (proposals and disputes) or Resolved (final
+-- results), and exactly one 'MF.Market' contract exists per market at each
+-- stage.
 module Outcomia.MarketRecordsTest where
 
 import Canton.MarketFactory qualified as MF
@@ -28,14 +29,15 @@ import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Resolution
 import Outcomia.ResolutionTest qualified as R
 
--- | Inputs: a reader, the market's view before its result and the current
--- record. Checks that the record's view is the market's with status Closed,
+-- | Inputs: the expected status, a reader, the market's view before its
+-- result and the current record. Checks that the record's view is the
+-- market's with that status,
 -- both as the ledger computes it and from the record's payload, and that it
 -- is the only 'MF.Market' contract with that reference.
-closedAs : (Template t, HasEnsure t, HasToInterface t MF.Market) => Party -> MF.MarketView -> ContractId t -> Script ()
-closedAs reader market record = do
+recordAs : (Template t, HasEnsure t, HasToInterface t MF.Market) => MF.MarketStatus -> Party -> MF.MarketView -> ContractId t -> Script ()
+recordAs status reader market record = do
   let cid = toInterfaceContractId @MF.Market record
-      expected = market with status = MF.Closed
+      expected = market with status
   found <- queryInterfaceContractId reader cid
   found === Some expected
   payload <- queryContractId reader record
@@ -122,7 +124,7 @@ rootProposal = script do
   proposal <- submit a.operator do
     exerciseCmd p.market Binary_ProposeResolution with
       disputes = u.settings; protocol = u.protocol; outcome = YesWins; evidence = R.validEvidence
-  closedAs a.operator market proposal
+  recordAs MF.ResolutionPending a.operator market proposal
   pure Root with
     market
     f = D.Fixture with
@@ -131,7 +133,7 @@ rootProposal = script do
       alicePosition = u.alicePosition; bobPosition = u.bobPosition; proposal
 
 -- | A protocol-root market: the proposal, the dispute and the upheld result
--- all show the market's view, Closed.
+-- all show the market's view: pending, then resolved.
 test_binary_root_records_keep_the_market_view : Script ()
 test_binary_root_records_keep_the_market_view = script do
   r <- rootProposal
@@ -141,9 +143,9 @@ test_binary_root_records_keep_the_market_view = script do
   r.market.status === MF.Open
   r.market.access === MF.Public
   opened <- D.openDispute f a.alice f.aliceBalance f.alicePosition
-  closedAs a.operator r.market opened.dispute
+  recordAs MF.ResolutionPending a.operator r.market opened.dispute
   final <- D.rule f f.ruler opened.dispute Uphold
-  closedAs a.operator r.market final
+  recordAs MF.Resolved a.operator r.market final
 
 -- | An undisputed protocol-root result keeps the market's view.
 test_undisputed_binary_result_keeps_the_market_view : Script ()
@@ -153,10 +155,10 @@ test_undisputed_binary_result_keeps_the_market_view = script do
   proposal <- R.loadProposal operator r.f.proposal
   setTime proposal.disputeEndsAt
   final <- submit operator do exerciseCmd r.f.proposal ResolutionProposal_Finalize
-  closedAs operator r.market final
+  recordAs MF.Resolved operator r.market final
 
--- | A corrected, undisputed multi-outcome result shows the market's view,
--- Closed, at every stage.
+-- | A corrected, undisputed multi-outcome result shows the market's view at
+-- every stage: pending, then resolved.
 test_corrected_multi_result_keeps_the_market_view : Script ()
 test_corrected_multi_result_keeps_the_market_view = script do
   m <- M.open
@@ -168,14 +170,14 @@ test_corrected_multi_result_keeps_the_market_view = script do
   first <- submit (actAs m.f.secondAdmin <> readAs a.operator) do
     exerciseCmd m.market Multi_Propose with
       actor = m.f.secondAdmin; roles; disputes = m.disputes; result = Winner 1; evidence = M.proofDoc
-  closedAs a.operator market first
+  recordAs MF.ResolutionPending a.operator market first
   corrected <- submit (actAs m.f.admin <> readAs [a.operator, m.f.secondAdmin]) do
     exerciseCmd first MultiProposal_Correct with
       resolver = m.f.admin; roles; replacementResult = Winner 2; replacementEvidence = M.proofDoc
-  closedAs a.operator market corrected
+  recordAs MF.ResolutionPending a.operator market corrected
   setTime (addRelTime a.now (hours 27))
   multiFinal <- submit a.operator do exerciseCmd corrected MultiProposal_Finalize
-  closedAs a.operator market multiFinal
+  recordAs MF.Resolved a.operator market multiFinal
 
 -- | A restricted binary factory market keeps its factory reference and its
 -- policy through the proposal, the dispute and the ruling.
@@ -193,7 +195,7 @@ test_binary_factory_records_keep_the_market_view = script do
     exerciseCmd (fromInterfaceContractId @BinaryMarket r.created.market) Binary_FactoryPropose with
       actor = f.secondAdmin; roles = FT.factoryRoles current; disputes = r.settings
       outcome = YesWins; evidence = R.validEvidence
-  closedAs a.operator market proposal
+  recordAs MF.ResolutionPending a.operator market proposal
   pending <- R.loadProposal a.operator proposal
   -- Test-only lot: trusted signers create Alice's single YES contract.
   lot <- submit [f.custody.vault, a.alice] do
@@ -202,13 +204,13 @@ test_binary_factory_records_keep_the_market_view = script do
     exerciseCmd proposal ResolutionProposal_Dispute with
       disputer = a.alice; settings = r.settings; holding = toInterfaceContractId @MarketHolding lot
       balance = r.balance; extraArgs = C.registryContext
-  closedAs a.operator market opened.dispute
+  recordAs MF.ResolutionPending a.operator market opened.dispute
   final <- submit (actAs r.ruler <> readAs (ledgerReaders f)) do
     exerciseCmd opened.dispute DisputedProposal_Rule with
       admin = r.ruler; roles = toInterfaceContractId @Roles.ProtocolRoles r.protocol
       scopeRoles = Some (FT.factoryRoles current); ruling = RuleInvalid
       extraArgs = C.registryContext
-  closedAs a.operator market final
+  recordAs MF.Resolved a.operator market final
 
 -- | A restricted multi-outcome market keeps its outcomes and its policy
 -- through the proposal, the dispute and the ruling.
@@ -226,7 +228,7 @@ test_multi_records_keep_the_market_view = script do
     exerciseCmd (fromInterfaceContractId @MultiMarket r.created.market) Multi_Propose with
       actor = f.secondAdmin; roles = FT.factoryRoles current; disputes = r.settings
       result = Winner 1; evidence = M.proofDoc
-  closedAs a.operator market proposal
+  recordAs MF.ResolutionPending a.operator market proposal
   found <- queryContractId a.operator proposal
   key <- case found of
     Some value -> pure value.key
@@ -238,10 +240,10 @@ test_multi_records_keep_the_market_view = script do
     exerciseCmd proposal MultiProposal_Dispute with
       disputer = a.alice; settings = r.settings; holding = toInterfaceContractId @MarketHolding lot
       balance = r.balance; extraArgs = C.registryContext
-  closedAs a.operator market opened.dispute
+  recordAs MF.ResolutionPending a.operator market opened.dispute
   final <- submit (actAs r.ruler <> readAs (ledgerReaders f)) do
     exerciseCmd opened.dispute DisputedMultiProposal_Rule with
       admin = r.ruler; roles = toInterfaceContractId @Roles.ProtocolRoles r.protocol
       scopeRoles = Some (FT.factoryRoles current); ruling = MultiRuleInvalid
       extraArgs = C.registryContext
-  closedAs a.operator market final
+  recordAs MF.Resolved a.operator market final

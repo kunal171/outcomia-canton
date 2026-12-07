@@ -265,7 +265,7 @@ template MultiProposal
     ensure validMultiProposal this
 
     interface instance MF.Market for MultiProposal where
-      view = multiRecordView this
+      view = multiRecordView MF.ResolutionPending this
 
     -- | A current factory admin replaces the result or evidence before the
     -- review delay ends; the full delay and the dispute window restart.
@@ -386,7 +386,7 @@ template DisputedMultiProposal
       bondAmount > 0.0
 
     interface instance MF.Market for DisputedMultiProposal where
-      view = multiRecordView proposal
+      view = multiRecordView MF.ResolutionPending proposal
 
     -- | Inputs: a protocol admin, the protocol's roles, the issuing factory's
     -- roles, the ruling and registry context. Errors: the period ended, a
@@ -478,15 +478,16 @@ template MultiFinal
         finalizedAt == proposal.proposedAt
 
     interface instance MF.Market for MultiFinal where
-      view = multiRecordView proposal
+      view = multiRecordView MF.Resolved proposal
 
 -- | The standard view of a result record (proposal, dispute or final
--- result): the market as its own view showed it, with trading Closed.
-multiRecordView : MultiProposal -> MF.MarketView
-multiRecordView proposal = MF.MarketView with
+-- result): the market as its own view showed it, with the given status
+-- (ResolutionPending until the result is final, then Resolved).
+multiRecordView : MF.MarketStatus -> MultiProposal -> MF.MarketView
+multiRecordView status proposal = MF.MarketView with
   ref = marketRef proposal.key
   creator = proposal.creator; question = proposal.terms.question
-  outcomes = proposal.terms.outcomes; closeAt = proposal.terms.closeAt; status = MF.Closed
+  outcomes = proposal.terms.outcomes; closeAt = proposal.terms.closeAt; status
   access = optional MF.Public MF.Restricted proposal.access
 
 -- | The final result: the proposal's, unless a dispute changed it.
