@@ -163,6 +163,8 @@ template MultiMarket
           Open -> MF.Open
           Closed -> MF.Closed
           Draft -> MF.Draft
+          -- Never: only binary markets are live, and the ensure rejects it.
+          Paused -> MF.Closed
         access = optional MF.Public MF.Restricted access
 
     -- | A current admin of the issuing factory stops trading early. Not a

@@ -13,6 +13,7 @@ import Splice.Api.Token.MetadataV1 (ExtraArgs)
 import Outcomia.Custody
 import Outcomia.DisputeSettings
 import Outcomia.Holdings (MarketHolding)
+import Outcomia.Live (liveSeconds)
 import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Types
 import Canton.MarketFactory (FactoryRef)
@@ -48,6 +49,8 @@ template ResolutionProposal
     disputeWindowSeconds : Int
     -- | Holders can dispute until this time; finalization waits for it.
     disputeEndsAt : Time
+    -- | The market's live fixture, copied when the result is proposed.
+    live : Optional LiveFixture
   where
     signatory key.operator, creator
     observer proposedBy, fallbackObservers terms
@@ -298,7 +301,12 @@ validProposal proposal = proposal.key.marketId > 0 && boundedText 64 proposal.ke
   null (termsErrors proposal.creator proposal.marketCreatedAt proposal.terms) &&
   proposal.marketCreatedAt <= proposal.openedAt && proposal.openedAt < proposal.terms.closeAt &&
   null (evidenceErrors proposal.evidence) && proposal.revision >= 0 &&
-  eligibleResolverFor proposal.key.scope proposal.creator proposal.terms proposal.proposedBy proposal.proposedAt &&
+  (eligibleResolverFor proposal.key.scope proposal.creator proposal.terms proposal.proposedBy proposal.proposedAt ||
+    (proposal.live /= None && proposal.proposedAt >= proposal.openedAt &&
+      primaryAt proposal.terms proposal.proposedAt)) &&
+  (proposal.live == None ||
+    (proposal.key.scope == None && proposal.terms.resolutionDelaySeconds <= liveSeconds &&
+      proposal.disputeWindowSeconds <= liveSeconds)) &&
   proposal.finalizableAt == addRelTime proposal.proposedAt (seconds proposal.terms.resolutionDelaySeconds) &&
   minDisputeWindowSeconds <= proposal.disputeWindowSeconds &&
   proposal.disputeWindowSeconds <= maxDisputeSeconds &&
@@ -360,6 +368,13 @@ eligibleResolver creator terms resolver now = now >= effectiveEarliest terms &&
     None -> False
     Some policy -> resolver == policy.resolver && now >= policy.availableAt &&
       (case policy.deadlineAt of None -> True; Some deadline -> now < deadline))
+
+-- | True while a market's primary resolution is open: before its fallback
+-- becomes available, or always without one. Live settling stops then.
+primaryAt : BinaryTerms -> Time -> Bool
+primaryAt terms now = case terms.fallback of
+  None -> True
+  Some policy -> now < policy.availableAt
 
 -- | Inputs: market scope, signed creator/terms, resolver and time. Result:
 -- protocol-root markets use 'eligibleResolver'. Factory markets have no

@@ -288,7 +288,7 @@ createBinary factory creator terms restriction instrument admitted now = do
     operator = factory.operator; protocolName = factory.protocolName
     marketId = number; creator; terms = binary; createdAt = now
     status = Open; closeReason = None; openedAt = Some now
-    factory = Some factory.ref; access = restriction; disputeWindowSeconds = None
+    factory = Some factory.ref; access = restriction; disputeWindowSeconds = None; live = None
   _ <- create MarketReserve with
     key; vault = factory.vault; creator; terms = binary; createdAt = now
     factory = admitted.factory; assetDecimals = admitted.assetDecimals
