@@ -96,7 +96,7 @@ template ResolutionProposal
         now <- getTime
         assertMsg "Resolution review delay has not elapsed" (now >= finalizableAt)
         assertMsg "The dispute window is still open" (now >= disputeEndsAt)
-        create FinalResolution with proposal = this; finalizedAt = now; dispute = None
+        create FinalResolution with proposal = this; finalizedAt = now; dispute = None; voidedBy = None
 
     -- | Inputs: a holder of this market's contracts, the live dispute
     -- settings, one of its lots, its balance in the market's collateral and
@@ -222,6 +222,7 @@ template DisputedProposal
             disputer; openedAt; ruledBy = Some admin; ruling = Some ruling; outcome
             bondRefunded = refunded
             clubPenaltyDue = refunded && marketKey.scope /= None
+          voidedBy = None
 
     -- | Inputs: any stakeholder. Errors: before the extension ends. Result:
     -- the market becomes Invalid and the treasury can claim the bond. No club
@@ -241,6 +242,7 @@ template DisputedProposal
           dispute = Some DisputeRecord with
             disputer; openedAt; ruledBy = None; ruling = None; outcome = Invalid
             bondRefunded = False; clubPenaltyDue = False
+          voidedBy = None
 
 -- | Inputs: the market key, the factory roles a ruler presents and the ruler.
 -- Protocol-root markets need none. For factory markets the roles must be the
@@ -270,13 +272,19 @@ template FinalResolution
     finalizedAt : Time
     -- | Set when the proposal was disputed; its outcome is then final.
     dispute : Optional DisputeRecord
+    -- | Set when an admin voided a market nobody proposed a result for. The
+    -- proposal is then the void's Invalid snapshot (see 'validVoid').
+    voidedBy : Optional Party
   where
     signatory proposal.key.operator, proposal.creator
     observer proposal.proposedBy, fallbackObservers proposal.terms,
       optional [] (\d -> [d.disputer]) dispute
-    ensure validProposal proposal && case dispute of
-      None -> finalizedAt >= proposal.finalizableAt && finalizedAt >= proposal.disputeEndsAt
-      Some record -> finalizedAt >= record.openedAt && record.openedAt >= proposal.proposedAt
+    ensure case voidedBy of
+      None -> validProposal proposal && case dispute of
+        None -> finalizedAt >= proposal.finalizableAt && finalizedAt >= proposal.disputeEndsAt
+        Some record -> finalizedAt >= record.openedAt && record.openedAt >= proposal.proposedAt
+      Some admin -> validVoid proposal && proposal.proposedBy == admin && dispute == None &&
+        finalizedAt == proposal.proposedAt
 
 -- | The final outcome: the proposal's, unless a dispute changed it.
 finalOutcome : FinalResolution -> ResolutionOutcome
@@ -295,6 +303,42 @@ validProposal proposal = proposal.key.marketId > 0 && boundedText 64 proposal.ke
   minDisputeWindowSeconds <= proposal.disputeWindowSeconds &&
   proposal.disputeWindowSeconds <= maxDisputeSeconds &&
   proposal.disputeEndsAt == addRelTime proposal.proposedAt (seconds proposal.disputeWindowSeconds)
+
+-- | How long after its resolution time a market nobody proposed a result for
+-- can be voided: 60 days, as on Solana.
+strandedSeconds : Int
+strandedSeconds = 5184000
+
+-- | Summary of every void's evidence.
+voidSummary : Text
+voidSummary = "Voided: no result was proposed within 60 days of the resolution time"
+
+-- | Inputs: immutable terms. Result: when an admin may void the market if
+-- nobody proposed a result: 60 days after the latest of the earliest
+-- resolution time, the close and the fallback's start.
+strandedAt : BinaryTerms -> Time
+strandedAt terms = addRelTime start (seconds strandedSeconds)
+  where
+    start = max (max (effectiveEarliest terms) terms.closeAt)
+      (optional terms.closeAt (\policy -> policy.availableAt) terms.fallback)
+
+-- | A void's fixed evidence: the summary and the market's rules document.
+voidEvidence : BinaryTerms -> ResolutionEvidence
+voidEvidence terms = ResolutionEvidence with
+  summary = voidSummary
+  documentUri = terms.rules.documentUri
+  documentSha256 = terms.rules.documentSha256
+
+-- | Inputs: the snapshot a void records. Result: the opened market's history
+-- with an Invalid outcome, the fixed evidence and revision 0, taken at or after
+-- 'strandedAt' with no review delay or dispute window.
+validVoid : ResolutionProposal -> Bool
+validVoid p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &&
+  null (termsErrors p.creator p.marketCreatedAt p.terms) &&
+  p.marketCreatedAt <= p.openedAt && p.openedAt < p.terms.closeAt &&
+  p.outcome == Invalid && p.evidence == voidEvidence p.terms && p.revision == 0 &&
+  p.proposedAt >= strandedAt p.terms && p.finalizableAt == p.proposedAt &&
+  p.disputeWindowSeconds == 0 && p.disputeEndsAt == p.proposedAt
 
 -- | Inputs: immutable terms and proposed ledger time. Result: the earliest
 -- eligible time. Administrative early closure never accelerates this schedule.

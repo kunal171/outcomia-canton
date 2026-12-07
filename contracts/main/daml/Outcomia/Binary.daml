@@ -183,6 +183,40 @@ template BinaryMarket
         assertMsg "Closure reason must contain 1 to 500 characters" (boundedText 500 reason)
         create this with status = Closed; closeReason = Some reason
 
+    -- | Inputs: a protocol admin, the protocol's roles and, for factory
+    -- markets, the issuing factory's roles. Errors: a market never opened,
+    -- before 'Resolution.strandedAt', a non-admin, or an admin who could not
+    -- rule on its dispute (the creator, the fallback or an admin of the issuing
+    -- factory), so a resolver cannot void a market by staying silent. Result:
+    -- the market is consumed and its final result is Invalid; no funds move.
+    -- Matches Solana's `void_stranded_prediction`; as for rulings, the
+    -- admin's own positions are not checked.
+    choice Binary_VoidStranded : ContractId Resolution.FinalResolution
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        scopeRoles : Optional (ContractId Roles.ProtocolRoles)
+      controller admin
+      do
+        Roles.checkAdmin roles operator protocolName None admin
+        opened <- case openedAt of
+          Some timestamp -> pure timestamp
+          None -> abort "Only a previously opened market can be voided"
+        now <- getTime
+        assertMsg "A market can be voided 60 days after its resolution time"
+          (now >= Resolution.strandedAt terms)
+        assertMsg "This admin cannot void this market"
+          (admin /= creator && not (admin `elem` Resolution.fallbackObservers terms))
+        let key = MarketKey operator protocolName marketId factory
+        Resolution.requireOutsideScope key scopeRoles admin
+        create Resolution.FinalResolution with
+          proposal = Resolution.ResolutionProposal with
+            key; creator; terms; marketCreatedAt = createdAt; openedAt = opened
+            proposedBy = admin; outcome = Resolution.Invalid
+            evidence = Resolution.voidEvidence terms; proposedAt = now
+            finalizableAt = now; revision = 0; disputeWindowSeconds = 0; disputeEndsAt = now
+          finalizedAt = now; dispute = None; voidedBy = Some admin
+
     -- | Factory markets: any current factory admin proposes once the earliest
     -- resolution time has passed. Same proposal boundary as protocol markets.
     choice Binary_FactoryPropose : ContractId Resolution.ResolutionProposal
