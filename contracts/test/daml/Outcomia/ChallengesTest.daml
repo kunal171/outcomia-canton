@@ -1,0 +1,537 @@
+-- | Direct challenges: escrow, accept, cancel, expiry and payout through
+-- resolution and redemption, checked against actual registry holdings.
+-- Mirrors Solana's `create_challenge`, `accept_challenge` and
+-- `cancel_challenge` (docs/challenges.md).
+module Outcomia.ChallengesTest where
+
+import Canton.MarketFactory qualified as MF
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (unique)
+import DA.Optional (isSome)
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+import Splice.Api.Token.HoldingV2 qualified as H
+import Outcomia.Binary
+import Outcomia.Custody
+import Outcomia.CustodyTest qualified as C
+import Outcomia.Fixtures (termsFor)
+import Outcomia.Live (LiveAuthority(..))
+import Outcomia.LiveTest qualified as L
+import Outcomia.Positions
+import Outcomia.PositionsTest qualified as P
+import Outcomia.Resolution
+import Outcomia.ResolutionTest qualified as R
+import Outcomia.TokenHarness
+import Outcomia.Types
+
+-- | An open protocol-root market and its reserve, with Alice (the
+-- challenger) and Bob (the invitee) each holding 5 in their accounts.
+data Fixture = Fixture with
+    p : P.Fixture
+    bobBalance : ContractId AssetBalance
+  deriving (Eq, Show)
+
+operatorOf : Fixture -> Party
+operatorOf f = f.p.custody.asset.operator
+
+vaultOf : Fixture -> Party
+vaultOf f = f.p.custody.vault
+
+issuerOf : Fixture -> Party
+issuerOf f = f.p.custody.asset.issuer
+
+aliceOf : Fixture -> Party
+aliceOf f = f.p.custody.asset.alice
+
+bobOf : Fixture -> Party
+bobOf f = f.p.custody.asset.bob
+
+-- | Every submitter reads everything, so only authorization or a guard can
+-- explain a failure.
+as : Fixture -> Party -> Commands a -> Script a
+as f party = submit (actAs party <> readAs [operatorOf f, vaultOf f, issuerOf f, aliceOf f, bobOf f])
+
+failsAs : Fixture -> Party -> Commands a -> Script ()
+failsAs f party = submitMustFail (actAs party <> readAs [operatorOf f, vaultOf f, issuerOf f, aliceOf f, bobOf f])
+
+-- | Inputs: asset precision, contract lot and a change to the fixture terms.
+setupWith : Int -> Int -> (BinaryTerms -> BinaryTerms) -> Script Fixture
+setupWith precision lot change = script do
+  custody <- C.setupWithPrecision Good precision
+  let a = custody.asset
+  funded <- C.deposit custody custody.balance 5.0 [toInterfaceContractId @H.Holding a.input]
+  (protocol, draft) <- submit a.operator do
+    exerciseCmd a.protocol Protocol_CreateBinary with
+      creator = a.operator; terms = change ((termsFor a.issuer a.now) with quantityLot = lot)
+  root <- submit [a.operator, custody.vault] do
+    createCmd PositionRegistry with operator = a.operator; vault = custody.vault; protocolName = "outcomia"; marketIds = []
+  (registry, reserve) <- submit a.operator do
+    exerciseCmd root PositionRegistry_CreateReserve with creator = a.operator; protocol; market = draft; admission = a.admission
+  market <- submit a.operator do exerciseCmd draft Binary_Open with protocol
+  (authority, opened) <- submit (actAs a.bob <> readAs a.operator) do
+    exerciseCmd custody.authority VaultAuthority_OpenBalance with owner = a.bob; admission = a.admission
+  bobFunded <- fund custody opened a.bob 5.0
+  let positions = P.Fixture with
+        custody = (custody with authority); protocol; draft; market; registry; reserve
+        balance = funded.balance
+  pure Fixture with p = positions; bobBalance = bobFunded
+
+setup : Script Fixture
+setup = setupWith 6 1 identity
+
+-- | Issues `amount` to `owner`'s wallet and deposits it into their account.
+fund : C.Fixture -> ContractId AssetBalance -> Party -> Decimal -> Script (ContractId AssetBalance)
+fund c account owner amount = do
+  let a = c.asset
+  input <- submit a.issuer do
+    createCmd TestHolding with
+      issuer = a.issuer; account = H.Account (Some owner) None ""
+      instrument = H.InstrumentId a.issuer "test-USD"; amount; locked = None
+  moved <- submit (actAs owner <> readAs [a.operator, a.issuer]) do
+    exerciseCmd account AssetBalance_Deposit with
+      admission = a.admission; inputs = [toInterfaceContractId @H.Holding input]; amount
+      extraArgs = C.registryContext
+  pure moved.balance
+
+-- | A funded account of the operator, which signs every challenge and
+-- reserve: no choice may move a challenge's money through it.
+operatorAccount : Fixture -> Decimal -> Script (ContractId AssetBalance)
+operatorAccount f amount = do
+  (_, opened) <- submit (operatorOf f) do
+    exerciseCmd f.p.custody.authority VaultAuthority_OpenBalance with
+      owner = operatorOf f; admission = f.p.custody.asset.admission
+  fund f.p.custody opened (operatorOf f) amount
+
+data Offer = Offer with
+    reserve : ContractId MarketReserve
+    market : ContractId BinaryMarket
+    invitee : Party
+    balance : ContractId AssetBalance
+    outcome : Outcome
+    price : Decimal
+    quantity : Int
+  deriving (Eq, Show)
+
+-- | Alice challenges Bob: YES at 0.60 × 3, a stake of 1.80.
+offer : Fixture -> Offer
+offer f = Offer with
+  reserve = f.p.reserve; market = f.p.market; invitee = bobOf f; balance = f.p.balance
+  outcome = Yes; price = 0.6; quantity = 3
+
+createFor : Fixture -> Offer -> Commands ChallengeCreated
+createFor f o = exerciseCmd o.reserve MarketReserve_CreateChallenge with
+  challenger = aliceOf f; invitee = o.invitee; market = o.market; balance = o.balance
+  outcome = o.outcome; price = o.price; quantity = o.quantity; extraArgs = C.registryContext
+
+make : Fixture -> Offer -> Script ChallengeCreated
+make f o = as f (aliceOf f) (createFor f o)
+
+rejected : Fixture -> Offer -> Script ()
+rejected f o = failsAs f (aliceOf f) (createFor f o)
+
+acceptWith : ContractId Challenge -> ContractId BinaryMarket -> ContractId MarketReserve -> ContractId AssetBalance -> Commands ChallengeAccepted
+acceptWith challenge market reserve balance = exerciseCmd challenge Challenge_Accept with
+  market; reserve; balance; extraArgs = C.registryContext
+
+-- | Bob accepts with the fixture's market, reserve and account.
+acceptFor : Fixture -> ContractId Challenge -> Commands ChallengeAccepted
+acceptFor f challenge = acceptWith challenge f.p.market f.p.reserve f.bobBalance
+
+cancelWith : ContractId Challenge -> ContractId AssetBalance -> Commands (ContractId AssetBalance)
+cancelWith challenge balance = exerciseCmd challenge Challenge_Cancel with balance; extraArgs = C.registryContext
+
+expireWith : ContractId Challenge -> ContractId AssetBalance -> Optional TradingStop -> Commands (ContractId AssetBalance)
+expireWith challenge balance stopped = exerciseCmd challenge Challenge_Expire with
+  balance; stopped; extraArgs = C.registryContext
+
+loadAccount : Fixture -> ContractId AssetBalance -> Script AssetBalance
+loadAccount f cid = do
+  Some value <- queryContractId (vaultOf f) cid
+  pure value
+
+loadChallenge : Fixture -> ContractId Challenge -> Script Challenge
+loadChallenge f cid = do
+  Some value <- queryContractId (vaultOf f) cid
+  pure value
+
+loadLot : Fixture -> ContractId PositionLot -> Script PositionLot
+loadLot f cid = do
+  Some value <- queryContractId (vaultOf f) cid
+  pure value
+
+holdingAmount : Fixture -> ContractId H.Holding -> Script Decimal
+holdingAmount f cid = do
+  holdings <- query @TestHolding (issuerOf f)
+  pure (sum [h.amount | (id, h) <- holdings, toInterfaceContractId @H.Holding id == cid])
+
+closeTime : Fixture -> Time
+closeTime f = (termsFor (issuerOf f) f.p.custody.asset.now).closeAt
+
+-- | Every vault holding backs exactly one bucket (an account, a challenge's
+-- stake or a reserve) and each holds exactly what it records. Each reserve's
+-- complete sets equal its market's lots, and all holdings, wallets included,
+-- add up to `supply`.
+assertConserved : Fixture -> Decimal -> Script ()
+assertConserved f supply = do
+  holdings <- query @TestHolding (issuerOf f)
+  accounts <- query @AssetBalance (vaultOf f)
+  challenges <- query @Challenge (vaultOf f)
+  reserves <- query @MarketReserve (vaultOf f)
+  lots <- query @PositionLot (vaultOf f)
+  let amountAt cid = sum [h.amount | (id, h) <- holdings, toInterfaceContractId @H.Holding id == cid]
+      backing = [cid | (_, b) <- accounts, Some cid <- [b.cash]] ++ [c.cash | (_, c) <- challenges] ++
+        [cid | (_, r) <- reserves, Some cid <- [r.cash]]
+      recorded = sum [b.available | (_, b) <- accounts] + sum [c.stake | (_, c) <- challenges] +
+        sum [intToDecimal r.completeSets | (_, r) <- reserves]
+  assert (unique backing)
+  assert (all (\(_, b) -> optional 0.0 amountAt b.cash == b.available) accounts)
+  assert (all (\(_, c) -> amountAt c.cash == c.stake) challenges)
+  assert (all (\(_, r) -> optional 0.0 amountAt r.cash == intToDecimal r.completeSets) reserves)
+  sum [h.amount | (_, h) <- holdings, h.account.owner == Some (vaultOf f)] === recorded
+  sum [h.amount | (_, h) <- holdings] === supply
+  forA_ reserves (\(_, r) -> do
+    let own = [lot | (_, lot) <- lots, lot.key == r.key]
+    (sum [lot.yes | lot <- own], sum [lot.no | lot <- own]) === (r.completeSets, r.completeSets))
+
+-- | A copy of the fixture's market and reserve under another market number,
+-- scope and access. Only a test can create these directly.
+rawMarket : Fixture -> Int -> Optional MF.FactoryRef -> Optional MF.PolicyRef -> Script (ContractId BinaryMarket, ContractId MarketReserve)
+rawMarket f marketId scope access = do
+  Some m <- queryContractId (operatorOf f) f.p.market
+  Some r <- queryContractId (vaultOf f) f.p.reserve
+  market <- submit (operatorOf f) do createCmd m with marketId; factory = scope; access
+  reserve <- submit [operatorOf f, vaultOf f] do
+    createCmd r with key = (r.key with marketId; scope)
+  pure (market, reserve)
+
+-- | Proposes, finalizes and binds `outcome` once the market closes.
+settle : Fixture -> ContractId MarketReserve -> ResolutionOutcome -> Script (ContractId SettledReserve, ContractId FinalResolution)
+settle f reserve outcome = do
+  setTime (closeTime f)
+  disputes <- R.fundedDisputes f.p.custody
+  proposal <- submit (operatorOf f) do
+    exerciseCmd f.p.market Binary_ProposeResolution with
+      disputes; protocol = f.p.protocol; outcome; evidence = R.validEvidence
+  pending <- R.loadProposal (operatorOf f) proposal
+  setTime pending.finalizableAt
+  final <- submit (operatorOf f) do exerciseCmd proposal ResolutionProposal_Finalize
+  settled <- submit (actAs (operatorOf f) <> readAs [vaultOf f, issuerOf f]) do
+    exerciseCmd reserve MarketReserve_BindResolution with resolution = final
+  pure (settled, final)
+
+redeem : Fixture -> Party -> ContractId SettledReserve -> ContractId AssetBalance -> ContractId PositionLot -> Script RedemptionResult
+redeem f owner reserve balance position = as f owner do
+  exerciseCmd reserve SettledReserve_Redeem with
+    owner; balance; positions = [position]; extraArgs = C.registryContext
+
+test_creating_moves_the_stake_into_the_challenge : Script ()
+test_creating_moves_the_stake_into_the_challenge = script do
+  f <- setup
+  created <- make f (offer f)
+  c <- loadChallenge f created.challenge
+  (c.challenger, c.invitee, c.outcome) === (aliceOf f, bobOf f, Yes)
+  (c.price, c.quantity, c.stake, c.closeAt) === (0.6, 3, 1.8, closeTime f)
+  account <- loadAccount f created.balance
+  account.available === 3.2
+  escrow <- holdingAmount f c.cash
+  escrow === 1.8
+  -- Nothing is minted yet, and the invitee sees the challenge.
+  reserve <- P.loadReserve f.p f.p.reserve
+  reserve.completeSets === 0
+  seen <- queryContractId (bobOf f) created.challenge
+  assert (isSome seen)
+  assertConserved f 10.0
+
+test_only_the_challenger_creates_with_their_own_account : Script ()
+test_only_the_challenger_creates_with_their_own_account = script do
+  f <- setup
+  -- Bob cannot create Alice's challenge.
+  failsAs f (bobOf f) (createFor f (offer f))
+  -- Alice cannot stake the operator's money, although the operator signs
+  -- the reserve, nor Bob's.
+  theirs <- operatorAccount f 2.0
+  rejected f ((offer f) with balance = theirs)
+  rejected f ((offer f) with balance = f.bobBalance)
+  assertConserved f 12.0
+
+test_challenge_terms_follow_the_market : Script ()
+test_challenge_terms_follow_the_market = script do
+  f <- setup
+  forA_ [0.0, 1.0, -0.1, 0.605] (\price -> rejected f ((offer f) with price))
+  forA_ [0, -3] (\quantity -> rejected f ((offer f) with quantity))
+  forA_ [aliceOf f, vaultOf f] (\invitee -> rejected f ((offer f) with invitee))
+  -- 0.99 × 6 = 5.94 is more than Alice holds; 0.50 × 10 is all of it.
+  rejected f ((offer f) with price = 0.99; quantity = 6)
+  whole <- make f ((offer f) with price = 0.5; quantity = 10)
+  account <- loadAccount f whole.balance
+  (account.available, account.cash) === (0.0, None)
+  assertConserved f 10.0
+
+test_quantity_follows_the_market_lot : Script ()
+test_quantity_follows_the_market_lot = script do
+  f <- setupWith 6 2 identity
+  rejected f ((offer f) with quantity = 3)
+  created <- make f ((offer f) with quantity = 4)
+  c <- loadChallenge f created.challenge
+  c.stake === 2.4
+
+test_stake_follows_collateral_precision : Script ()
+test_stake_follows_collateral_precision = script do
+  -- One decimal place: 0.25 × 1 cannot settle, 0.25 × 2 = 0.5 can.
+  f <- setupWith 1 1 identity
+  rejected f ((offer f) with price = 0.25; quantity = 1)
+  created <- make f ((offer f) with price = 0.25; quantity = 2)
+  c <- loadChallenge f created.challenge
+  c.stake === 0.5
+
+test_only_public_protocol_root_markets : Script ()
+test_only_public_protocol_root_markets = script do
+  f <- setup
+  let scope = MF.FactoryRef with operator = operatorOf f; namespace = "outcomia"; factoryId = "club-1"
+      policy = MF.PolicyRef with operator = operatorOf f; namespace = "outcomia"; policyId = "club-1"
+  (restricted, restrictedReserve) <- rawMarket f 7 None (Some policy)
+  rejected f ((offer f) with market = restricted; reserve = restrictedReserve)
+  (scoped, scopedReserve) <- rawMarket f 8 (Some scope) None
+  rejected f ((offer f) with market = scoped; reserve = scopedReserve)
+  -- The same copy as a public protocol-root market is accepted...
+  (public, publicReserve) <- rawMarket f 9 None None
+  created <- make f ((offer f) with market = public; reserve = publicReserve)
+  -- ...but not with another market's reserve.
+  rejected f ((offer f) with market = public; balance = created.balance)
+
+test_creating_needs_an_open_market : Script ()
+test_creating_needs_an_open_market = script do
+  f <- setup
+  closed <- submit (operatorOf f) do
+    exerciseCmd f.p.market Binary_Close with protocol = f.p.protocol; reason = "Stopped early"
+  rejected f ((offer f) with market = closed)
+
+test_creating_stops_at_the_close_time : Script ()
+test_creating_stops_at_the_close_time = script do
+  f <- setup
+  setTime (addRelTime (closeTime f) (seconds (-1)))
+  created <- make f (offer f)
+  setTime (closeTime f)
+  rejected f ((offer f) with balance = created.balance)
+
+test_accepting_mints_one_pair_for_each_side : Script ()
+test_accepting_mints_one_pair_for_each_side = script do
+  f <- setup
+  created <- make f (offer f)
+  -- Bob splits one set first, so the reserve already holds backing.
+  split <- as f (bobOf f) do
+    exerciseCmd f.p.reserve MarketReserve_Split with
+      owner = bobOf f; market = f.p.market; balance = f.bobBalance; quantity = 1
+      extraArgs = C.registryContext; eligibility = None
+  accepted <- as f (bobOf f) (acceptWith created.challenge f.p.market split.reserve split.balance)
+  -- Bob pays 0.40 × 3 = 1.20; Alice paid her 1.80 at creation. No fee.
+  bob <- loadAccount f accepted.balance
+  alice <- loadAccount f created.balance
+  (alice.available, bob.available) === (3.2, 2.8)
+  reserve <- P.loadReserve f.p accepted.reserve
+  reserve.completeSets === 4
+  mine <- loadLot f accepted.challengerPosition
+  theirs <- loadLot f accepted.inviteePosition
+  (mine.owner, mine.yes, mine.no) === (aliceOf f, 3, 0)
+  (theirs.owner, theirs.yes, theirs.no) === (bobOf f, 0, 3)
+  -- A challenge pays out once.
+  gone <- queryContractId (vaultOf f) created.challenge
+  gone === None
+  failsAs f (bobOf f) (acceptWith created.challenge f.p.market accepted.reserve accepted.balance)
+  assertConserved f 10.0
+
+test_a_no_challenge_gives_the_invitee_yes : Script ()
+test_a_no_challenge_gives_the_invitee_yes = script do
+  f <- setup
+  created <- make f ((offer f) with outcome = No; price = 0.3; quantity = 2)
+  accepted <- as f (bobOf f) (acceptFor f created.challenge)
+  bob <- loadAccount f accepted.balance
+  alice <- loadAccount f created.balance
+  (alice.available, bob.available) === (4.4, 3.6)
+  mine <- loadLot f accepted.challengerPosition
+  theirs <- loadLot f accepted.inviteePosition
+  (mine.owner, mine.yes, mine.no) === (aliceOf f, 0, 2)
+  (theirs.owner, theirs.yes, theirs.no) === (bobOf f, 2, 0)
+  assertConserved f 10.0
+
+test_only_the_invitee_accepts_with_their_own_account : Script ()
+test_only_the_invitee_accepts_with_their_own_account = script do
+  f <- setup
+  created <- make f (offer f)
+  forA_ [aliceOf f, operatorOf f, issuerOf f] (\party -> failsAs f party (acceptFor f created.challenge))
+  -- Bob cannot make Alice or the operator, who both sign the challenge, pay
+  -- his side.
+  theirs <- operatorAccount f 2.0
+  forA_ [created.balance, theirs] (\balance ->
+    failsAs f (bobOf f) (acceptWith created.challenge f.p.market f.p.reserve balance))
+  _ <- as f (bobOf f) (acceptFor f created.challenge)
+  assertConserved f 12.0
+
+test_the_invitee_pays_the_rest_up_to_their_whole_balance : Script ()
+test_the_invitee_pays_the_rest_up_to_their_whole_balance = script do
+  f <- setup
+  first <- make f (offer f)
+  second <- make f ((offer f) with price = 0.5; balance = first.balance)
+  -- Bob keeps 1.20: enough for 0.40 × 3, not for 0.50 × 3.
+  kept <- submit (actAs (bobOf f) <> readAs (issuerOf f)) do
+    exerciseCmd f.bobBalance AssetBalance_Withdraw with amount = 3.8; extraArgs = C.registryContext
+  failsAs f (bobOf f) (acceptWith second.challenge f.p.market f.p.reserve kept.balance)
+  accepted <- as f (bobOf f) (acceptWith first.challenge f.p.market f.p.reserve kept.balance)
+  bob <- loadAccount f accepted.balance
+  (bob.available, bob.cash) === (0.0, None)
+  assertConserved f 10.0
+
+test_accepting_needs_this_open_market : Script ()
+test_accepting_needs_this_open_market = script do
+  f <- setup
+  created <- make f (offer f)
+  (other, otherReserve) <- rawMarket f 9 None None
+  closed <- submit (operatorOf f) do
+    exerciseCmd f.p.market Binary_Close with protocol = f.p.protocol; reason = "Stopped early"
+  failsAs f (bobOf f) (acceptWith created.challenge closed f.p.reserve f.bobBalance)
+  -- Another open market does not help, with this reserve or its own.
+  failsAs f (bobOf f) (acceptWith created.challenge other f.p.reserve f.bobBalance)
+  failsAs f (bobOf f) (acceptWith created.challenge other otherReserve f.bobBalance)
+  assertConserved f 10.0
+
+test_accepting_stops_at_the_close_time : Script ()
+test_accepting_stops_at_the_close_time = script do
+  f <- setup
+  first <- make f (offer f)
+  second <- make f ((offer f) with balance = first.balance)
+  setTime (addRelTime (closeTime f) (seconds (-1)))
+  accepted <- as f (bobOf f) (acceptFor f first.challenge)
+  setTime (closeTime f)
+  failsAs f (bobOf f) (acceptWith second.challenge f.p.market accepted.reserve accepted.balance)
+
+test_accepting_checks_the_escrow : Script ()
+test_accepting_checks_the_escrow = script do
+  f <- setup
+  created <- make f (offer f)
+  c <- loadChallenge f created.challenge
+  -- A challenge whose holding has more than its stake (only the signers
+  -- could create one) cannot be accepted.
+  extra <- submit (issuerOf f) do
+    createCmd TestHolding with
+      issuer = issuerOf f; account = H.Account (Some (vaultOf f)) None ""
+      instrument = H.InstrumentId (issuerOf f) "test-USD"; amount = 2.0; locked = None
+  forged <- submit [operatorOf f, vaultOf f, aliceOf f] do
+    createCmd c with cash = toInterfaceContractId @H.Holding extra
+  failsAs f (bobOf f) (acceptFor f forged)
+  _ <- as f (bobOf f) (acceptFor f created.challenge)
+  pure ()
+
+test_the_challenger_cancels_at_any_time : Script ()
+test_the_challenger_cancels_at_any_time = script do
+  f <- setup
+  created <- make f (offer f)
+  forA_ [bobOf f, operatorOf f] (\party -> failsAs f party (cancelWith created.challenge created.balance))
+  -- The stake only goes back to the challenger's own account.
+  theirs <- operatorAccount f 2.0
+  failsAs f (aliceOf f) (cancelWith created.challenge theirs)
+  failsAs f (aliceOf f) (cancelWith created.challenge f.bobBalance)
+  refunded <- as f (aliceOf f) (cancelWith created.challenge created.balance)
+  account <- loadAccount f refunded
+  account.available === 5.0
+  -- Cancelled is final: no accept and no second refund.
+  failsAs f (bobOf f) (acceptFor f created.challenge)
+  failsAs f (aliceOf f) (cancelWith created.challenge refunded)
+  assertConserved f 12.0
+
+test_cancelling_works_after_the_market_resolved : Script ()
+test_cancelling_works_after_the_market_resolved = script do
+  f <- setup
+  created <- make f (offer f)
+  _ <- settle f f.p.reserve YesWins
+  refunded <- as f (aliceOf f) (cancelWith created.challenge created.balance)
+  account <- loadAccount f refunded
+  account.available === 5.0
+
+test_the_operator_expires_once_trading_stops : Script ()
+test_the_operator_expires_once_trading_stops = script do
+  f <- setup
+  first <- make f (offer f)
+  second <- make f ((offer f) with balance = first.balance)
+  let alice = second.balance
+  -- Before the close time the market trades: no proof, or an Open market,
+  -- is not enough.
+  failsAs f (operatorOf f) (expireWith first.challenge alice None)
+  failsAs f (operatorOf f) (expireWith first.challenge alice (Some (StopMarket f.p.market)))
+  (other, _) <- rawMarket f 9 None None
+  closed <- submit (operatorOf f) do
+    exerciseCmd f.p.market Binary_Close with protocol = f.p.protocol; reason = "Stopped early"
+  -- Another market's closed record is no proof for this one.
+  otherClosed <- submit (operatorOf f) do
+    exerciseCmd other Binary_Close with protocol = f.p.protocol; reason = "Stopped early"
+  failsAs f (operatorOf f) (expireWith first.challenge alice (Some (StopMarket otherClosed)))
+  -- Only the operator expires, and only into the challenger's account.
+  forA_ [aliceOf f, bobOf f] (\party ->
+    failsAs f party (expireWith first.challenge alice (Some (StopMarket closed))))
+  theirs <- operatorAccount f 2.0
+  failsAs f (operatorOf f) (expireWith first.challenge theirs (Some (StopMarket closed)))
+  refunded <- as f (operatorOf f) (expireWith first.challenge alice (Some (StopMarket closed)))
+  -- After the close time no proof is needed.
+  setTime (closeTime f)
+  done <- as f (operatorOf f) (expireWith second.challenge refunded None)
+  account <- loadAccount f done
+  account.available === 5.0
+  assertConserved f 12.0
+
+test_a_live_stop_or_result_before_the_close_time_expires : Script ()
+test_a_live_stop_or_result_before_the_close_time_expires = script do
+  live <- L.setup >>= L.register
+  let p = live.orders.positions
+      op = L.operatorOf live
+      alice = L.aliceOf live
+      bob = p.custody.asset.bob
+      admin = AsAdmin (L.rolesOf live)
+      reads = actAs op <> readAs [p.custody.vault, p.custody.asset.issuer, alice]
+      create balance = submit (actAs alice <> readAs [op, p.custody.vault, p.custody.asset.issuer]) do
+        exerciseCmd p.reserve MarketReserve_CreateChallenge with
+          challenger = alice; invitee = bob; market = p.market; balance; outcome = Yes; price = 0.6; quantity = 1
+          extraArgs = C.registryContext
+      expire challenge balance stopped = submit reads do
+        exerciseCmd challenge Challenge_Expire with balance; stopped = Some stopped; extraArgs = C.registryContext
+  first <- create p.balance
+  second <- create first.balance
+  third <- create second.balance
+  paused <- submit op do exerciseCmd p.market Binary_LivePause with actor = op; authority = admin
+  afterPause <- expire first.challenge third.balance (StopMarket paused)
+  proposal <- submit op do
+    exerciseCmd paused Binary_SettleLive with
+      actor = op; authority = admin; disputes = live.settings; outcome = YesWins; evidence = R.validEvidence
+  afterProposal <- expire second.challenge afterPause (StopProposal proposal)
+  pending <- R.loadProposal op proposal
+  setTime (max pending.finalizableAt pending.disputeEndsAt)
+  final <- submit op do exerciseCmd proposal ResolutionProposal_Finalize
+  -- Still a day before the close time.
+  done <- expire third.challenge afterProposal (StopFinal final)
+  Some account <- queryContractId p.custody.vault done
+  account.available === 5.0
+
+runPayout : ResolutionOutcome -> Decimal -> Decimal -> Script ()
+runPayout outcome alicePaid bobPaid = script do
+  f <- setup
+  created <- make f (offer f)
+  accepted <- as f (bobOf f) (acceptFor f created.challenge)
+  (settled, _) <- settle f accepted.reserve outcome
+  alice <- redeem f (aliceOf f) settled created.balance accepted.challengerPosition
+  bob <- redeem f (bobOf f) alice.reserve accepted.balance accepted.inviteePosition
+  (alice.paid, bob.paid) === (alicePaid, bobPaid)
+  a <- loadAccount f alice.balance
+  b <- loadAccount f bob.balance
+  (a.available, b.available) === (3.2 + alicePaid, 3.8 + bobPaid)
+  Some final <- queryContractId (vaultOf f) bob.reserve
+  (final.yesOutstanding, final.noOutstanding, final.remainingCollateral, final.cash) === (0, 0, 0.0, None)
+  holdings <- query @TestHolding (issuerOf f)
+  sum [h.amount | (_, h) <- holdings] === 10.0
+
+test_yes_pays_the_yes_side : Script ()
+test_yes_pays_the_yes_side = runPayout YesWins 3.0 0.0
+
+test_no_pays_the_no_side : Script ()
+test_no_pays_the_no_side = runPayout NoWins 0.0 3.0
+
+test_invalid_refunds_half_per_contract : Script ()
+test_invalid_refunds_half_per_contract = runPayout Invalid 1.5 1.5
