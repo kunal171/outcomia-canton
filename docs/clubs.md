@@ -42,10 +42,22 @@ never changes when an implementation upgrades.
 
 | Contract | Signatories / observers | Purpose |
 | --- | --- | --- |
-| `ClubRegistry` | operator, vault | Numbers clubs, counts clubs per owner and holds the club rules; `ClubRegistry_CreateClub` (any party) creates the club and its own factory |
-| `Club` | operator, owner / members, invitees | The whole roster, invitations, market policy, listing and caps; it implements `EligibilityPolicy` |
+| `ClubRegistry` | operator, vault | Numbers clubs, counts clubs per owner, holds the club rules and creator grants; `ClubRegistry_CreateClub` (a wallet with a grant) creates the club and its own factory |
+| `Club` | operator, owner / members, invitees | The whole roster, invitations, market policy, listing, caps and creator track; it implements `EligibilityPolicy` |
 | Club factory | operator, vault / club admins | An `OutcomiaMarketFactory` with `ByPolicy` the club; its admins stay in sync with the club |
 
+- **Creator grants:** creating a club or accepting club ownership needs a grant
+  for the wallet in `ClubRegistry.creators`, as on Solana.
+  - **Granting:** `ClubRegistry_GrantCreator`, by any current protocol-root admin.
+    It records the track the wallet qualified through (`Leaderboard`, `Official`,
+    `ActiveMember`, `Forecaster`, `GraduatedMember`, `Vouched`, `Creator`,
+    `Stake`, `Event`), the admin and the time. The admin checks the track's rule
+    first; the ledger only records it.
+  - **Revoking:** `ClubRegistry_RevokeCreator`, by any current protocol-root admin.
+    It stops new clubs only: owned clubs keep running.
+  - **One grant per wallet:** to change a track, revoke and grant again.
+  - **Badge:** a club stores its creator's track in `Club.creatorTrack`; it stays
+    when ownership moves.
 - **Roles:**
   - **Owner:** manages admins and transfers ownership in two steps (nominate, then
     accept).
@@ -81,6 +93,7 @@ These match Solana's club rules
 | Member caps | `publicMemberCap` / `privateMemberCap`, capped at 256 until membership moves to per-member contracts; every join path checks the cap |
 | Admin cap | `maxClubAdmins` (owner included), checked on promotion and ownership transfer |
 | Owned clubs | `ClubRegistry.owned`; creation and `ClubRegistry_AcceptOwnership` are refused at `maxOwnedClubs` |
+| Creator grants | `ClubRegistry.creators`; creation and `ClubRegistry_AcceptOwnership` are refused without one |
 | Rule changes | `ClubRegistry_SetRules` applies to new clubs and `Club_ApplyRules` to an existing one; lowering a cap removes nobody |
 | Listing | `Club_SetListing`: request-to-join or open, a 1–32 character topic and up to 280 characters of description; any change clears verification |
 | Verification | `Club_VerifyListing` by a protocol-root admin; club-scoped roles are rejected, so a club can't verify itself |
