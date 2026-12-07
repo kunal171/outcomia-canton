@@ -7,7 +7,9 @@ from the market's reserve.
 flowchart LR
   Market[Opened market] -->|eligible resolver| Pending[Proposal]
   Pending -->|correction before the delay ends| Pending
-  Pending -->|operator, after the delay| Final[FinalResolution]
+  Pending -->|holder, inside the window| Disputed[DisputedProposal]
+  Disputed -->|admin rules, or it expires| Final
+  Pending -->|operator, after the delay and the window| Final[FinalResolution]
   Final -->|operator binds the reserve| Settled[SettledReserve]
   Settled -->|owner redeems lots| Balance[Asset balance]
 ```
@@ -41,23 +43,92 @@ claims a role is rejected. Always pass the current protocol ID.
   - the outcome: `YesWins`, `NoWins` or `Invalid`;
   - evidence: a 1–4,096-character summary, an `https://` or `ar://` URI of at most
     512 characters, and a lowercase SHA-256;
-  - a revision, and `finalizableAt = proposedAt + review delay`.
+  - a revision, and `finalizableAt = proposedAt + review delay`;
+  - its dispute window, `disputeEndsAt = proposedAt + window` (see
+    [Disputes](#disputes)).
+- **Settings first:** every proposal choice takes the operator's
+  `DisputeSettings`, so markets can't receive proposals until they exist.
 - **Correcting** (`ResolutionProposal_Correct`) needs the eligible active resolver,
   must come before `finalizableAt`, and must change the outcome or evidence. It
-  increments the revision and restarts the full delay. Identical or failed
-  corrections leave the timer unchanged.
+  increments the revision and restarts the full delay and the dispute window.
+  Identical or failed corrections leave the timers unchanged.
 - **Fallback takeover:** a fallback can replace a primary proposal after handover,
   but only before the current deadline.
 
 The evidence checks confirm the format, not truth or availability: the app must
 verify the document.
 
+## Disputes
+
+These match Solana's disputes (outcomia `docs/clubs.md`, Disputes). Multi-outcome
+markets don't have them yet.
+
+**Settings** (`DisputeSettings`, operator):
+
+| Setting | Solana value |
+| --- | --- |
+| Window for protocol-root markets | 3 days |
+| Window for factory (club) markets | 5 days |
+| Bond | 1 whole collateral unit |
+| Ruling period, then one extension | 7 days, then 7 more |
+| Treasury | A party |
+
+Settings changes apply to later proposals and disputes. `readers` see the
+settings without disclosure; disputers usually get them from the operator.
+
+**A market's own window.** Before its result is proposed, the creator of a
+protocol-root market can set a shorter window, from 15 minutes up to the regular
+one (`Binary_SetDisputeWindow`). Price markets use 30 minutes. Factory markets
+can't.
+
+**Opening** (`ResolutionProposal_Dispute`):
+- **Who:** a holder of the market's contracts. The disputer presents one of its
+  lots through the `MarketHolding` interface; the vault must have signed it.
+- **When:** inside the window, once per market: the dispute consumes the
+  proposal, so it can no longer be corrected or finalized.
+- **Bond:** `AssetBalance_LockBond` moves it from the disputer's balance into a
+  `BondEscrow` that only the operator releases.
+
+**Ruling** (`DisputedProposal_Rule`, before `expiresAt`):
+- **Who:** an active protocol admin who isn't the creator, the resolver, the
+  fallback or the disputer. For a factory market the admin presents the issuing
+  factory's roles and must not be one of its admins.
+
+  | Ruling | Result | Bond |
+  | --- | --- | --- |
+  | `Uphold` | Proposed outcome is final | Forfeited to the treasury |
+  | `Overturn o` | `o`, which must differ and not be Invalid | Refunded to the disputer's wallet |
+  | `RuleInvalid` | Invalid, paying ½ per side | Refunded |
+
+- **Club penalty:** Overturn or Invalid on a factory market sets
+  `clubPenaltyDue` in the dispute record. Penalties aren't collected yet, as on
+  Solana.
+
+**Expiry** (`DisputedProposal_Expire`, any party to the dispute, from
+`expiresAt`): the market becomes Invalid and the bond is forfeited, with no club
+penalty.
+
+**Forfeited bonds** become a `BondForfeit`, which the treasury claims into its
+wallet (`BondForfeit_Claim`). A transfer to the treasury needs its own
+authorization, so a ruling can't send it directly.
+
+**Differences from Solana:**
+- Canton can't prove a party holds no lots, so the ruler's own positions are
+  not checked.
+- Canton keeps no record of former factory admins, so an admin who left in the
+  last 90 days is not excluded.
+- Refunds go to the disputer's wallet, not back to its balance.
+
 ## Finalization
 
-Only the operator finalizes, at or after `finalizableAt`. It creates
-`FinalResolution`, an exact snapshot that nothing can change. Revoking a resolver
-later does not undo an earlier valid proposal. The operator is a liveness
-dependency.
+Only the operator finalizes, at or after both `finalizableAt` and
+`disputeEndsAt`. It creates `FinalResolution`, an exact snapshot that nothing can
+change. Revoking a resolver later does not undo an earlier valid proposal. The
+operator is a liveness dependency.
+
+A ruling or an expiry creates `FinalResolution` too, with a `dispute` record.
+`finalOutcome` gives the outcome to pay: the ruling's, or the proposal's when
+there was no dispute.
 
 ## Redemption
 

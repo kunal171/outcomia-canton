@@ -15,7 +15,7 @@ Only the production DAR is deployable. The test DAR adds `daml-script` and a tes
 token registry, which also injects faults (short outputs, failed transfers) to
 check rollbacks.
 
-- **Suite size:** 253 Daml scripts passed as of 2026-11-27.
+- **Suite size:** 264 Daml scripts passed as of 2026-12-07.
 - **Message limit:** the test package raises the script-service message limit to
   32 MiB, because the 128-order capacity test returns a large history. This is a
   test transport setting, not a ledger limit.

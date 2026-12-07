@@ -6,7 +6,7 @@ package. Packages:
 
 | Package | Contents |
 | --- | --- |
-| `contracts/roles` | Read-only `ProtocolRoles` interface, kept apart for upgrade safety |
+| `contracts/roles` | Read-only `ProtocolRoles` and `MarketHolding` interfaces, kept apart for upgrade safety |
 | `contracts/factory` | Interface-only market factory standard (see [clubs](clubs.md)) |
 | `contracts/main` | Protocol, custody, positions, orders, resolution, clubs, multi-outcome, profiles |
 | `contracts/test` | Daml Script tests, a test token registry and fault injection |

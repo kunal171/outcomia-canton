@@ -98,5 +98,6 @@ are never disclosed. Requesters see the club only while their request is pending
 | Club market terms and book | Eligible traders, through operator disclosure. `OrderReference` has no owner, so the book reveals prices and sizes, not who placed them. |
 | Orders, positions, balances | Their owner, the vault and the operator |
 
-Members who are removed keep any data they already received. Club security
-deposits, disputes and penalties (Solana milestones 2–4) are not built on Canton yet.
+Members who are removed keep any data they already received. Outcome disputes
+(Solana milestone 3) are built; see [resolution](resolution.md#disputes). Club
+security deposits and penalties (milestones 2 and 4) are not built on Canton yet.
