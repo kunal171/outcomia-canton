@@ -31,7 +31,7 @@ import Outcomia.Custody
 import Outcomia.DisputeSettings
 import Outcomia.Holdings (HoldingView(..), MarketHolding)
 import Outcomia.ProtocolRoles qualified as Roles
-import Outcomia.Resolution (ResolutionEvidence, evidenceErrors, requireOutsideScope)
+import Outcomia.Resolution (ResolutionEvidence(..), evidenceErrors, requireOutsideScope, strandedSeconds, voidSummary)
 import Outcomia.Types
 import Outcomia.Validation (boundedText, validDigest)
 
@@ -179,6 +179,33 @@ template MultiMarket
         assertMsg "Closure reason must contain 1 to 500 characters" (boundedText 500 reason)
         create this with status = Closed; closeReason = Some reason
 
+    -- | Inputs: a protocol admin, the protocol's roles and the issuing
+    -- factory's roles. Errors: before 'multiStrandedAt', a non-admin, the
+    -- creator or an admin of the issuing factory, who could not rule on a
+    -- dispute of this market. Result: the market is consumed and its final
+    -- result is invalid; no funds move. Matches Solana's
+    -- `void_stranded_multi_outcome`.
+    choice Multi_VoidStranded : ContractId MultiFinal
+      with
+        admin : Party
+        roles : ContractId Roles.ProtocolRoles
+        scopeRoles : Optional (ContractId Roles.ProtocolRoles)
+      controller admin
+      do
+        Roles.checkAdmin roles key.operator key.protocolName None admin
+        now <- getTime
+        assertMsg "A market can be voided 60 days after its resolution time"
+          (now >= multiStrandedAt terms)
+        assertMsg "This admin cannot void this market" (admin /= creator)
+        requireOutsideScope key scopeRoles admin
+        create MultiFinal with
+          proposal = MultiProposal with
+            key; creator; terms; marketCreatedAt = createdAt; openedAt
+            proposedBy = admin; result = InvalidResult; winnerIndex = None
+            evidence = multiVoidEvidence terms; proposedAt = now; finalizableAt = now
+            revision = 0; disputeWindowSeconds = 0; disputeEndsAt = now
+          finalizedAt = now; dispute = None; voidedBy = Some admin
+
     -- | A current factory admin proposes a winner or invalid once the earliest
     -- resolution time has passed. Consumes the market, so one proposal exists
     -- per market and split stops. The proposal gets the factory dispute
@@ -266,7 +293,7 @@ template MultiProposal
         now <- getTime
         assertMsg "Resolution review delay has not elapsed" (now >= finalizableAt)
         assertMsg "The dispute window is still open" (now >= disputeEndsAt)
-        create MultiFinal with proposal = this; finalizedAt = now; dispute = None
+        create MultiFinal with proposal = this; finalizedAt = now; dispute = None; voidedBy = None
 
     -- | Inputs: a holder of this market's contracts, the live dispute
     -- settings, one of its lots, its balance in the market's collateral and
@@ -395,6 +422,7 @@ template DisputedMultiProposal
           dispute = Some MultiDisputeRecord with
             disputer; openedAt; ruledBy = Some admin; ruling = Some ruling; result
             winnerIndex = winnerOf result; bondRefunded = refunded; clubPenaltyDue = refunded
+          voidedBy = None
 
     -- | Inputs: any stakeholder. Errors: before the extension ends. Result:
     -- the market becomes invalid and the treasury can claim the bond. No club
@@ -414,6 +442,7 @@ template DisputedMultiProposal
           dispute = Some MultiDisputeRecord with
             disputer; openedAt; ruledBy = None; ruling = None; result = InvalidResult
             winnerIndex = None; bondRefunded = False; clubPenaltyDue = False
+          voidedBy = None
 
 -- | The final, unchangeable result.
 template MultiFinal
@@ -422,19 +451,48 @@ template MultiFinal
     finalizedAt : Time
     -- | Set when the proposal was disputed; its result is then final.
     dispute : Optional MultiDisputeRecord
+    -- | Set when an admin voided a market nobody proposed a result for. The
+    -- proposal is then the void's invalid snapshot (see 'validMultiVoid').
+    voidedBy : Optional Party
   where
     signatory proposal.key.operator, proposal.creator
     observer proposal.proposedBy, optional [] (\d -> [d.disputer]) dispute
-    ensure validMultiProposal proposal && case dispute of
-      None -> finalizedAt >= proposal.finalizableAt && finalizedAt >= proposal.disputeEndsAt
-      Some record -> finalizedAt >= record.openedAt && record.openedAt >= proposal.proposedAt &&
-        record.openedAt < proposal.disputeEndsAt &&
-        validResult (length proposal.terms.outcomes) record.result &&
-        record.winnerIndex == winnerOf record.result
+    ensure case voidedBy of
+      None -> validMultiProposal proposal && case dispute of
+        None -> finalizedAt >= proposal.finalizableAt && finalizedAt >= proposal.disputeEndsAt
+        Some record -> finalizedAt >= record.openedAt && record.openedAt >= proposal.proposedAt &&
+          record.openedAt < proposal.disputeEndsAt &&
+          validResult (length proposal.terms.outcomes) record.result &&
+          record.winnerIndex == winnerOf record.result
+      Some admin -> validMultiVoid proposal && proposal.proposedBy == admin && dispute == None &&
+        finalizedAt == proposal.proposedAt
 
 -- | The final result: the proposal's, unless a dispute changed it.
 finalMultiResult : MultiFinal -> MultiResult
 finalMultiResult final = optional final.proposal.result (\d -> d.result) final.dispute
+
+-- | Inputs: immutable terms. Result: when an admin may void the market if
+-- nobody proposed a result: 60 days after the later of the earliest
+-- resolution time and the close.
+multiStrandedAt : MultiTerms -> Time
+multiStrandedAt terms = addRelTime (max (earliest terms) terms.closeAt) (seconds strandedSeconds)
+
+-- | A void's fixed evidence: the summary and the market's rules document.
+multiVoidEvidence : MultiTerms -> ResolutionEvidence
+multiVoidEvidence terms = ResolutionEvidence with
+  summary = voidSummary; documentUri = terms.documentUri; documentSha256 = terms.documentSha256
+
+-- | Inputs: the snapshot a void records. Result: the market's history with
+-- an invalid result, the fixed evidence and revision 0, taken at or after
+-- 'multiStrandedAt' with no review delay or dispute window.
+validMultiVoid : MultiProposal -> Bool
+validMultiVoid p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &&
+  null (multiTermsErrors p.marketCreatedAt p.terms) &&
+  p.marketCreatedAt <= p.openedAt && p.openedAt < p.terms.closeAt &&
+  p.result == InvalidResult && p.winnerIndex == None &&
+  p.evidence == multiVoidEvidence p.terms && p.revision == 0 &&
+  p.proposedAt >= multiStrandedAt p.terms && p.finalizableAt == p.proposedAt &&
+  p.disputeWindowSeconds == 0 && p.disputeEndsAt == p.proposedAt
 
 validMultiProposal : MultiProposal -> Bool
 validMultiProposal p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &&

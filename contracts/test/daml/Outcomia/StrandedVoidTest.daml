@@ -1,0 +1,185 @@
+-- | Stranded markets: 60 days after a market could have been resolved, an
+-- admin who could rule on its dispute voids it if nobody proposed a result.
+-- Mirrors Solana's `void_stranded_prediction` and `void_stranded_multi_outcome`.
+module Outcomia.StrandedVoidTest where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Time (addRelTime, days, hours, seconds)
+import Outcomia.Binary
+import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeTest qualified as D
+import Outcomia.Factory
+import Outcomia.FactoryTest qualified as FT
+import Outcomia.LifecycleTest qualified as L
+import Outcomia.MultiOutcome
+import Outcomia.MultiOutcomeTest qualified as M
+import Outcomia.Positions
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Resolution
+import Outcomia.ResolutionTest qualified as R
+
+rolesOf : ContractId Protocol -> ContractId Roles.ProtocolRoles
+rolesOf = toInterfaceContractId
+
+voidBinary : ContractId BinaryMarket -> ContractId Protocol -> Party -> Optional (ContractId Roles.ProtocolRoles) -> Commands (ContractId FinalResolution)
+voidBinary market protocol admin scopeRoles = exerciseCmd market Binary_VoidStranded with
+  admin; roles = rolesOf protocol; scopeRoles
+
+test_stranded_binary_markets_void_invalid_after_60_days : Script ()
+test_stranded_binary_markets_void_invalid_after_60_days = script do
+  u <- D.funded
+  let p = u.fees.ledger.orders.positions
+      c = p.custody
+      a = c.asset
+      readers = [a.operator, a.issuer, c.vault]
+      void admin = submit (actAs admin <> readAs readers) do voidBinary p.market u.protocol admin None
+      voidFails admin = submitMustFail (actAs admin <> readAs readers) do voidBinary p.market u.protocol admin None
+  market <- L.marketFor a.operator p.market
+  let due = strandedAt market.terms
+  due === addRelTime market.terms.closeAt (days 60)
+  setTime (addRelTime due (seconds (-1)))
+  voidFails u.ruler
+  setTime due
+  -- The creator (the operator here) and a wallet that is not an admin.
+  voidFails a.operator
+  voidFails a.alice
+  final <- void u.ruler
+  Some result <- queryContractId a.operator final
+  result.voidedBy === Some u.ruler
+  result.dispute === None
+  result.finalizedAt === due
+  finalOutcome result === Invalid
+  result.proposal.proposedBy === u.ruler
+  result.proposal.evidence === voidEvidence market.terms
+  -- The market is gone: no second void and no proposal.
+  voidFails u.ruler
+  submitMustFail a.operator do
+    exerciseCmd p.market Binary_ProposeResolution with
+      disputes = u.settings; protocol = u.protocol; outcome = YesWins; evidence = R.validEvidence
+  -- A void snapshot is valid only as a void, with its own ruler, outcome and time.
+  let early = addRelTime due (seconds (-1))
+  forA_
+    [ result with voidedBy = Some a.alice
+    , result with voidedBy = None
+    , result with proposal = result.proposal with outcome = YesWins
+    , result with
+        finalizedAt = early
+        proposal = result.proposal with proposedAt = early; finalizableAt = early; disputeEndsAt = early
+    , result with proposal = result.proposal with evidence = R.validEvidence
+    ] (\bad -> submitMustFail a.operator do createCmd bad)
+  -- Invalid pays half a unit per contract: Alice's 3 YES pay 1.5.
+  reserve <- submit (actAs a.operator <> readAs [c.vault, a.issuer]) do
+    exerciseCmd u.fees.ledger.reserve MarketReserve_BindResolution with resolution = final
+  redeemed <- submit (actAs a.alice <> readAs [a.operator, a.issuer]) do
+    exerciseCmd reserve SettledReserve_Redeem with
+      owner = a.alice; balance = u.aliceBalance; positions = [u.alicePosition]
+      extraArgs = C.registryContext
+  redeemed.paid === 1.5
+
+test_resolvers_cannot_void_and_the_fallback_start_counts : Script ()
+test_resolvers_cannot_void_and_the_fallback_start_counts = script do
+  -- The fallback becomes available an hour after the close.
+  f <- R.setup None (Some (3600, None))
+  ruler <- allocatePartyByHint (PartyIdHint "VoidRuler")
+  protocol <- submit f.operator do
+    exerciseCmd f.protocol Protocol_SetAdmins with
+      replacementAdmins = [f.operator, f.creator, f.fallback, ruler]
+  let due = strandedAt f.terms
+      voidFails admin = submitMustFail (actAs admin <> readAs f.operator) do
+        voidBinary f.market protocol admin None
+  due === addRelTime f.terms.closeAt (hours 1 + days 60)
+  setTime (addRelTime f.terms.closeAt (days 60))
+  voidFails ruler
+  setTime due
+  -- Neither resolver can void a market by staying silent.
+  voidFails f.creator
+  voidFails f.fallback
+  final <- submit (actAs ruler <> readAs f.operator) do voidBinary f.market protocol ruler None
+  Some result <- queryContractId f.operator final
+  finalOutcome result === Invalid
+
+test_never_opened_markets_cannot_be_voided : Script ()
+test_never_opened_markets_cannot_be_voided = script do
+  (operator, creator, _, initial, (_, terms)) <- L.setup ()
+  (protocol, draft) <- submit creator do exerciseCmd initial Protocol_CreateBinary with creator; terms
+  setTime (strandedAt terms)
+  submitMustFail (actAs operator <> readAs creator) do voidBinary draft protocol operator None
+
+test_factory_markets_are_voided_by_an_admin_outside_the_factory : Script ()
+test_factory_markets_are_voided_by_an_admin_outside_the_factory = script do
+  f <- FT.setup
+  let a = FT.asset f
+  ruler <- allocatePartyByHint (PartyIdHint "FactoryVoidRuler")
+  insider <- allocatePartyByHint (PartyIdHint "FactoryVoidInsider")
+  protocol <- submit a.operator do
+    exerciseCmd a.protocol Protocol_SetAdmins with replacementAdmins = [a.operator, insider, ruler]
+  created <- FT.createAs f (FT.iface f.factory) f.admin (FT.standardTerms a)
+  let market = fromInterfaceContractId @BinaryMarket created.market
+      current = fromInterfaceContractId @OutcomiaMarketFactory created.factory
+  factory <- submit a.operator do
+    exerciseCmd current OutcomiaFactory_SetAdmins with
+      replacementAdmins = [f.admin, f.secondAdmin, insider]
+  value <- L.marketFor a.operator market
+  setTime (strandedAt value.terms)
+  let scope = Some (FT.factoryRoles factory)
+      voidFails admin scopeRoles = submitMustFail (actAs admin <> readAs a.operator) do
+        voidBinary market protocol admin scopeRoles
+  -- A factory admin, even a protocol admin; and rulers without the factory's roles.
+  voidFails insider scope
+  voidFails ruler None
+  voidFails ruler (Some (rolesOf protocol))
+  final <- submit (actAs ruler <> readAs a.operator) do voidBinary market protocol ruler scope
+  Some result <- queryContractId a.operator final
+  result.voidedBy === Some ruler
+  finalOutcome result === Invalid
+
+test_stranded_multi_markets_void_invalid : Script ()
+test_stranded_multi_markets_void_invalid = script do
+  m <- M.open
+  let a = FT.asset m.f
+  made <- M.split m 3
+  ruler <- allocatePartyByHint (PartyIdHint "MultiVoidRuler")
+  insider <- allocatePartyByHint (PartyIdHint "MultiVoidInsider")
+  protocol <- submit a.operator do
+    exerciseCmd a.protocol Protocol_SetAdmins with
+      replacementAdmins = [a.operator, m.f.admin, insider, ruler]
+  -- The creator has left the factory but is still a protocol admin.
+  factory <- submit a.operator do
+    exerciseCmd m.factory OutcomiaFactory_SetAdmins with
+      replacementAdmins = [m.f.secondAdmin, insider]
+  Some market <- queryContractId a.operator m.market
+  let due = multiStrandedAt market.terms
+      scope = Some (FT.factoryRoles factory)
+      voidCmd admin scopeRoles = exerciseCmd m.market Multi_VoidStranded with
+        admin; roles = rolesOf protocol; scopeRoles
+      voidFails admin scopeRoles = submitMustFail (actAs admin <> readAs a.operator) do
+        voidCmd admin scopeRoles
+  due === addRelTime market.terms.closeAt (days 60)
+  setTime (addRelTime due (seconds (-1)))
+  voidFails ruler scope
+  setTime due
+  -- The creator, a factory admin, and rulers without the factory's roles.
+  voidFails m.f.admin scope
+  voidFails insider scope
+  voidFails ruler None
+  final <- submit (actAs ruler <> readAs a.operator) do voidCmd ruler scope
+  Some result <- queryContractId a.operator final
+  result.voidedBy === Some ruler
+  result.dispute === None
+  finalMultiResult result === InvalidResult
+  result.proposal.winnerIndex === None
+  result.proposal.evidence === multiVoidEvidence market.terms
+  -- The market is gone; a void snapshot is valid only as a void.
+  voidFails ruler scope
+  forA_
+    [ result with voidedBy = Some insider
+    , result with voidedBy = None
+    , result with proposal = result.proposal with result = Winner 1; winnerIndex = Some 1
+    ] (\bad -> submitMustFail [a.operator, market.creator] do createCmd bad)
+  -- Twelve contracts refund a quarter each.
+  settled <- submit (actAs a.operator <> readAs (M.reads m.f)) do
+    exerciseCmd made.reserve MultiReserve_BindResolution with resolution = final
+  redemption <- M.redeem m settled made.balance [made.position]
+  redemption.paid === 3.0

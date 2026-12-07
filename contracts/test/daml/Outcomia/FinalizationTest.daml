@@ -194,7 +194,7 @@ testRevisionExhaustionAndForgedFinalTimeReject = script do
       resolver = f.creator; roles = toInterfaceContractId @Roles.ProtocolRoles f.protocol
       replacementOutcome = NoWins; replacementEvidence = correctedEvidence
   submitMustFail [f.operator, f.creator] do
-    createCmd FinalResolution with proposal = value; finalizedAt = value.proposedAt; dispute = None
+    createCmd FinalResolution with proposal = value; finalizedAt = value.proposedAt; dispute = None; voidedBy = None
   finals <- query @FinalResolution f.creator
   assert (null finals)
 
