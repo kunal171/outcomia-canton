@@ -154,9 +154,7 @@ template MultiMarket
 
     interface instance MF.Market for MultiMarket where
       view = MF.MarketView with
-        ref = MF.MarketRef with
-          factory = optional (MF.FactoryRef key.operator key.protocolName "protocol") identity key.scope
-          number = key.marketId
+        ref = marketRef key
         creator; question = terms.question; outcomes = terms.outcomes
         closeAt = terms.closeAt
         status = case status of
@@ -205,7 +203,7 @@ template MultiMarket
             key; creator; terms; marketCreatedAt = createdAt; openedAt
             proposedBy = admin; result = InvalidResult; winnerIndex = None
             evidence = multiVoidEvidence terms; proposedAt = now; finalizableAt = now
-            revision = 0; disputeWindowSeconds = 0; disputeEndsAt = now
+            revision = 0; disputeWindowSeconds = 0; disputeEndsAt = now; access
           finalizedAt = now; dispute = None; voidedBy = Some admin
 
     -- | A current factory admin proposes a winner or invalid once the earliest
@@ -236,6 +234,7 @@ template MultiMarket
           revision = 0
           disputeWindowSeconds = window
           disputeEndsAt = addRelTime now (seconds window)
+          access
 
 template MultiProposal
   with
@@ -257,10 +256,16 @@ template MultiProposal
     disputeWindowSeconds : Int
     -- | Holders can dispute until this time; finalization waits for it.
     disputeEndsAt : Time
+    -- | The market's eligibility policy, copied when the result is proposed,
+    -- so the standard 'MF.Market' view still shows it.
+    access : Optional MF.PolicyRef
   where
     signatory key.operator, creator
     observer proposedBy
     ensure validMultiProposal this
+
+    interface instance MF.Market for MultiProposal where
+      view = multiRecordView this
 
     -- | A current factory admin replaces the result or evidence before the
     -- review delay ends; the full delay and the dispute window restart.
@@ -380,6 +385,9 @@ template DisputedMultiProposal
       openedAt < proposal.disputeEndsAt && openedAt <= ruleBy && ruleBy <= expiresAt &&
       bondAmount > 0.0
 
+    interface instance MF.Market for DisputedMultiProposal where
+      view = multiRecordView proposal
+
     -- | Inputs: a protocol admin, the protocol's roles, the issuing factory's
     -- roles, the ruling and registry context. Errors: the period ended, a
     -- non-admin, an admin with a conflict (the creator, the proposer, the
@@ -468,6 +476,18 @@ template MultiFinal
           record.winnerIndex == winnerOf record.result
       Some admin -> validMultiVoid proposal && proposal.proposedBy == admin && dispute == None &&
         finalizedAt == proposal.proposedAt
+
+    interface instance MF.Market for MultiFinal where
+      view = multiRecordView proposal
+
+-- | The standard view of a result record (proposal, dispute or final
+-- result): the market as its own view showed it, with trading Closed.
+multiRecordView : MultiProposal -> MF.MarketView
+multiRecordView proposal = MF.MarketView with
+  ref = marketRef proposal.key
+  creator = proposal.creator; question = proposal.terms.question
+  outcomes = proposal.terms.outcomes; closeAt = proposal.terms.closeAt; status = MF.Closed
+  access = optional MF.Public MF.Restricted proposal.access
 
 -- | The final result: the proposal's, unless a dispute changed it.
 finalMultiResult : MultiFinal -> MultiResult

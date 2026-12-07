@@ -2,7 +2,7 @@
 -- introduced separately; a lifecycle contract alone never proves collateral.
 module Outcomia.Types where
 
-import Canton.MarketFactory (FactoryRef)
+import Canton.MarketFactory (FactoryRef(..), MarketRef(..))
 
 -- | YES and NO are outcomes, not votes. The eventual winning contract pays one
 -- unit of the configured collateral instrument, subject to final resolution.
@@ -44,6 +44,20 @@ data MarketKey = MarketKey with
     -- protocol root. Market numbers are unique only within one scope.
     scope : Optional FactoryRef
   deriving (Eq, Ord, Show)
+
+-- | Standard reference for protocol-root markets. Factory instances may not
+-- use the reserved `protocol` ID, so the two never collide.
+protocolScope : Party -> Text -> FactoryRef
+protocolScope operator protocolName =
+  FactoryRef with operator; namespace = protocolName; factoryId = "protocol"
+
+-- | A market's standard reference: its issuing factory, or 'protocolScope'
+-- for protocol-root markets, and its number there. Markets and their result
+-- records all build their 'Market' view's reference with this.
+marketRef : MarketKey -> MarketRef
+marketRef key = MarketRef with
+  factory = optional (protocolScope key.operator key.protocolName) identity key.scope
+  number = key.marketId
 
 -- | These criteria are authoritative structured market terms. The attachment
 -- hash identifies an external document; its bytes must be verified by clients.

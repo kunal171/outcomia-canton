@@ -164,9 +164,7 @@ template BinaryMarket
 
     interface instance MF.Market for BinaryMarket where
       view = MF.MarketView with
-        ref = MF.MarketRef with
-          factory = optional (protocolScope operator protocolName) identity factory
-          number = marketId
+        ref = marketRef (MarketKey operator protocolName marketId factory)
         creator; question = terms.question; outcomes = ["YES", "NO"]
         closeAt = terms.closeAt
         status = case status of
@@ -226,7 +224,7 @@ template BinaryMarket
             proposedBy = admin; outcome = Resolution.Invalid
             evidence = Resolution.voidEvidence terms; proposedAt = now
             finalizableAt = now; revision = 0; disputeWindowSeconds = 0; disputeEndsAt = now
-            live
+            live; access
           finalizedAt = now; dispute = None; voidedBy = Some admin
 
     -- | Factory markets: any current factory admin proposes once the earliest
@@ -440,12 +438,6 @@ requireEligible market party action proof = case market.access of
     None -> abort "This market is restricted: present an eligibility proof"
     Some value -> MF.checkEligibility value.policy expected party action value.evidence
 
--- | Standard reference for protocol-root markets. Factory instances may not
--- use the reserved `protocol` ID, so the two never collide.
-protocolScope : Party -> Text -> MF.FactoryRef
-protocolScope operator protocolName =
-  MF.FactoryRef with operator; namespace = protocolName; factoryId = "protocol"
-
 -- | Inputs: operator and full proposed admin list. Result: whether it is valid.
 -- Bound the list before duplicate checking. The operator is always an
 -- admin; no separate implicit role can drift from the configured membership.
@@ -497,3 +489,4 @@ newProposal checkWindow market disputes resolver outcome evidence = do
     disputeWindowSeconds = window
     disputeEndsAt = addRelTime now (seconds window)
     live = market.live
+    access = market.access
