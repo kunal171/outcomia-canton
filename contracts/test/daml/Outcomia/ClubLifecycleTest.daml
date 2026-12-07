@@ -1,0 +1,272 @@
+-- | Club lifecycle: club factories track their live markets; anyone settles
+-- a finished one, and the owner closes a club once none are live. Mirrors
+-- Solana's `settle_club_market` and `close_club`.
+module Outcomia.ClubLifecycleTest where
+
+import Canton.MarketFactory qualified as MF
+import Daml.Script
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.Time (addRelTime, seconds)
+import Outcomia.Binary
+import Outcomia.Clubs
+import Outcomia.ClubFeesTest qualified as CF
+import Outcomia.ClubsTest qualified as CT
+import Outcomia.CustodyTest qualified as C
+import Outcomia.Factory
+import Outcomia.FactoryTest qualified as FT
+import Outcomia.MultiOrders
+import Outcomia.MultiOutcome
+import Outcomia.MultiOutcomeTest qualified as MT
+import Outcomia.Orders
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Resolution
+import Outcomia.ResolutionTest qualified as R
+
+-- | A protocol admin outside the club, who voids stranded club markets.
+withRuler : CT.Fixture -> Script (Party, ContractId Roles.ProtocolRoles)
+withRuler f = do
+  let op = CT.operatorOf f
+  ruler <- allocateParty "LifecycleRuler"
+  [(current, _)] <- query @Protocol op
+  protocol <- submit op do
+    exerciseCmd current Protocol_SetAdmins with replacementAdmins = [op, ruler]
+  pure (ruler, toInterfaceContractId protocol)
+
+-- | A club's current factory (each market creation makes a new revision).
+factoryNamed : CT.Fixture -> Text -> Script (ContractId OutcomiaMarketFactory, OutcomiaMarketFactory)
+factoryNamed f name = do
+  factories <- query @OutcomiaMarketFactory (CT.operatorOf f)
+  case [(cid, v) | (cid, v) <- factories, v.ref.factoryId == name] of
+    [found] -> pure found
+    _ -> abort "Expected one club factory"
+
+clubFactory : CT.Fixture -> Script (ContractId OutcomiaMarketFactory, OutcomiaMarketFactory)
+clubFactory f = factoryNamed f "club-1"
+
+liveOf : CT.Fixture -> Script [Int]
+liveOf f = (\(_, v) -> v.live) <$> clubFactory f
+
+createIn : CT.Fixture -> ContractId Club -> MF.MarketTerms -> Script MF.MarketCreated
+createIn f club terms = do
+  (factory, _) <- clubFactory f
+  CT.as f f.owner do
+    exerciseCmd (toInterfaceContractId @MF.MarketFactory factory) MF.MarketFactory_Create with
+      creator = f.owner; terms; access = MF.Public; proof = CT.clubProof club
+
+-- | A genuine Invalid final: the market is voided once it is stranded.
+voidBinary : CT.Fixture -> Party -> ContractId Roles.ProtocolRoles -> ContractId BinaryMarket -> Script (ContractId FinalResolution)
+voidBinary f ruler roles market = do
+  Some value <- queryContractId (CT.operatorOf f) market
+  let name = optional "" (\ref -> ref.factoryId) value.factory
+  (factory, _) <- factoryNamed f name
+  setTime (strandedAt value.terms)
+  submit (actAs ruler <> readAs (CT.readers f)) do
+    exerciseCmd market Binary_VoidStranded with
+      admin = ruler; roles; scopeRoles = Some (toInterfaceContractId factory)
+
+voidMulti : CT.Fixture -> Party -> ContractId Roles.ProtocolRoles -> ContractId MultiMarket -> Script (ContractId MultiFinal)
+voidMulti f ruler roles market = do
+  Some value <- queryContractId (CT.operatorOf f) market
+  (factory, _) <- clubFactory f
+  setTime (multiStrandedAt value.terms)
+  submit (actAs ruler <> readAs (CT.readers f)) do
+    exerciseCmd market Multi_VoidStranded with
+      admin = ruler; roles; scopeRoles = Some (toInterfaceContractId factory)
+
+bookFor : CT.Fixture -> Text -> Int -> Script (ContractId OrderBook)
+bookFor f name number = do
+  books <- query @OrderBook (CT.operatorOf f)
+  case [cid | (cid, b) <- books, b.key.marketId == number, fmap (.factoryId) b.key.scope == Some name] of
+    [cid] -> pure cid
+    _ -> abort "Expected one book for the market"
+
+multiBookFor : CT.Fixture -> Int -> Script (ContractId MultiBook)
+multiBookFor f number = do
+  books <- query @MultiBook (CT.operatorOf f)
+  case [cid | (cid, b) <- books, b.key.marketId == number] of
+    [cid] -> pure cid
+    _ -> abort "Expected one book for the market"
+
+test_club_markets_stay_live_until_settled_and_block_closing : Script ()
+test_club_markets_stay_live_until_settled_and_block_closing = script do
+  f <- CT.setup
+  (ruler, roles) <- withRuler f
+  let op = CT.operatorOf f
+      terms = FT.standardTerms f.custody.asset
+  -- A rival club whose market #1 shares a number with this club's.
+  rival <- CT.as f f.outsider do
+    exerciseCmd f.created.registry ClubRegistry_CreateClub with
+      owner = f.outsider; name = "Rival"; kind = PrivateClub
+  rivalMarket <- CT.as f f.outsider do
+    exerciseCmd (toInterfaceContractId @MF.MarketFactory rival.factory) MF.MarketFactory_Create with
+      creator = f.outsider; terms; access = MF.Public; proof = CT.clubProof rival.club
+  first <- createIn f f.created.club terms
+  second <- createIn f f.created.club terms
+  live <- liveOf f
+  live === [1, 2]
+  let close registry factory = exerciseCmd registry ClubRegistry_CloseClub with
+        owner = f.owner; club = f.created.club; factory
+  (factory, _) <- clubFactory f
+  CT.failsAs f f.owner do close rival.registry factory
+  final <- voidBinary f ruler roles (fromInterfaceContractId first.market)
+  rivalFinal <- voidBinary f ruler roles (fromInterfaceContractId rivalMarket.market)
+  own <- bookFor f "club-1" 1
+  other <- bookFor f "club-1" 2
+  rivalBook <- bookFor f "club-2" 1
+  let settle factory final book = exerciseCmd factory OutcomiaFactory_SettleMarket with
+        actor = f.outsider; final; book
+  -- A result and book that another operator signs alone, copying this
+  -- market's scope and number, never settle it.
+  forger <- allocateParty "Forger"
+  forgerVault <- allocateParty "ForgerVault"
+  Some ownBook <- queryContractId op own
+  Some ownFinal <- queryContractId op final
+  let forgedKey = ownBook.key with operator = forger
+  forgedBook <- submit [forger, forgerVault] do
+    createCmd ownBook with key = forgedKey; vault = forgerVault
+  forgedFinal <- submit forger do
+    createCmd ownFinal with
+      voidedBy = Some forger
+      proposal = ownFinal.proposal with key = forgedKey; creator = forger; proposedBy = forger
+  submitMustFail (actAs forger <> readAs (CT.readers f)) do
+    exerciseCmd factory OutcomiaFactory_SettleMarket with
+      actor = forger; final = forgedFinal; book = forgedBook
+  -- Anyone settles a finished market of this factory with its own book, once.
+  CT.failsAs f f.outsider do settle factory final other
+  CT.failsAs f f.outsider do settle factory rivalFinal rivalBook
+  settled <- CT.as f f.outsider do settle factory final own
+  live <- liveOf f
+  live === [2]
+  -- Another club's settled factory never stands in for this club's.
+  (rivalFactory, _) <- factoryNamed f "club-2"
+  rivalDone <- CT.as f f.outsider do settle rivalFactory rivalFinal rivalBook
+  CT.failsAs f f.owner do close rival.registry rivalDone
+  CT.failsAs f f.outsider do settle settled final own
+  CT.failsAs f f.owner do close rival.registry settled
+  secondFinal <- voidBinary f ruler roles (fromInterfaceContractId second.market)
+  secondBook <- bookFor f "club-1" 2
+  done <- CT.as f f.bob do
+    exerciseCmd settled OutcomiaFactory_SettleMarket with
+      actor = f.bob; final = secondFinal; book = secondBook
+  live <- liveOf f
+  live === []
+  -- Only through this deployment's registry, with the club's own factory.
+  CT.failsAs f f.owner do close rival.registry rivalDone
+  elsewhere <- submit [op, f.custody.vault] do
+    createCmd ClubRegistry with
+      operator = op; vault = f.custody.vault; protocolName = "elsewhere"
+      assets = []; nextClub = 1; rules = defaultClubRules; owned = mempty; creators = mempty
+  CT.failsAs f f.owner do close elsewhere done
+  registry <- CT.as f f.owner do close rival.registry done
+  None <- queryContractId op f.created.club
+  Some counts <- queryContractId op registry
+  -- The owner's slot is free; the rival's owner still owns one club.
+  counts.owned === Map.fromList [(f.outsider, 1)]
+  -- The final result stays for redemption.
+  Some _ <- queryContractId op final
+  pure ()
+
+test_settling_needs_the_club_fees_withdrawn_and_no_penalty_due : Script ()
+test_settling_needs_the_club_fees_withdrawn_and_no_penalty_due = script do
+  t <- CF.tradeInClubMarket 2000
+  let f = t.f
+      a = f.custody.asset
+      op = CT.operatorOf f
+  (ruler, roles) <- withRuler f
+  [(market, _)] <- query @BinaryMarket op
+  final <- voidBinary f ruler roles market
+  (factory, _) <- clubFactory f
+  let settle final book = exerciseCmd factory OutcomiaFactory_SettleMarket with
+        actor = f.owner; final; book
+  CT.failsAs f f.owner do settle final t.book
+  -- A disputed result that is due a club penalty never settles.
+  Some voidValue <- queryContractId op final
+  let v = voidValue.proposal
+      proposal = v with
+        proposedBy = f.owner; outcome = YesWins; evidence = R.validEvidence
+        finalizableAt = addRelTime v.proposedAt (seconds v.terms.resolutionDelaySeconds)
+        disputeWindowSeconds = 900; disputeEndsAt = addRelTime v.proposedAt (seconds 900)
+      record = DisputeRecord with
+        disputer = a.alice; openedAt = v.proposedAt; ruledBy = Some ruler
+        ruling = Some (Overturn NoWins); outcome = NoWins; bondRefunded = True
+        clubPenaltyDue = True
+  penalized <- submit [op, f.owner] do
+    createCmd FinalResolution with
+      proposal; finalizedAt = v.proposedAt; dispute = Some record; voidedBy = None
+  Some book <- queryContractId op t.book
+  paid <- CT.as f f.owner do
+    exerciseCmd t.club Club_WithdrawFees with
+      book = t.book; amount = book.clubFees; extraArgs = C.registryContext
+  CT.failsAs f f.owner do settle penalized paid.book
+  -- The same dispute without a penalty settles.
+  cleared <- submit [op, f.owner] do
+    createCmd FinalResolution with
+      proposal; finalizedAt = v.proposedAt; voidedBy = None
+      dispute = Some record with clubPenaltyDue = False
+  _ <- CT.as f f.owner do settle cleared paid.book
+  live <- liveOf f
+  live === []
+
+test_multi_outcome_club_markets_settle_too : Script ()
+test_multi_outcome_club_markets_settle_too = script do
+  t <- CF.tradeInClubMultiMarket
+  let f = t.f
+      op = CT.operatorOf f
+  (ruler, roles) <- withRuler f
+  second <- createIn f t.club (MT.fourTerms f.custody.asset)
+  live <- liveOf f
+  live === [1, 2]
+  markets <- query @MultiMarket op
+  [first] <- pure [cid | (cid, m) <- markets, m.key.marketId == 1]
+  final <- voidMulti f ruler roles first
+  (factory, _) <- clubFactory f
+  otherBook <- multiBookFor f 2
+  let settle book = exerciseCmd factory OutcomiaFactory_SettleMultiMarket with
+        actor = f.owner; final; book
+  -- Another market's book, then club fees not withdrawn yet.
+  CT.failsAs f f.owner do settle otherBook
+  CT.failsAs f f.owner do settle t.book
+  Some book <- queryContractId op t.book
+  paid <- CT.as f f.owner do
+    exerciseCmd t.club Club_WithdrawMultiFees with
+      book = t.book; amount = book.clubFees; extraArgs = C.registryContext
+  _ <- CT.as f f.owner do settle paid.book
+  live <- liveOf f
+  live === [2]
+  -- A multi result due a club penalty never settles.
+  secondFinal <- voidMulti f ruler roles (fromInterfaceContractId second.market)
+  Some voidValue <- queryContractId op secondFinal
+  let v = voidValue.proposal
+      proposal = v with
+        proposedBy = f.owner; result = Winner 1; winnerIndex = Some 1; evidence = R.validEvidence
+        finalizableAt = addRelTime v.proposedAt (seconds v.terms.resolutionDelaySeconds)
+        disputeWindowSeconds = 900; disputeEndsAt = addRelTime v.proposedAt (seconds 900)
+      record = MultiDisputeRecord with
+        disputer = f.owner; openedAt = v.proposedAt; ruledBy = Some ruler
+        ruling = Some MultiRuleInvalid; result = InvalidResult; winnerIndex = None
+        bondRefunded = True; clubPenaltyDue = True
+      disputed due = submit [op, f.owner] do
+        createCmd MultiFinal with
+          proposal; finalizedAt = v.proposedAt; voidedBy = None
+          dispute = Some record with clubPenaltyDue = due
+  penalized <- disputed True
+  secondBook <- multiBookFor f 2
+  -- The factory moved on when the first market settled.
+  (current, _) <- clubFactory f
+  CT.failsAs f f.owner do
+    exerciseCmd current OutcomiaFactory_SettleMultiMarket with
+      actor = f.owner; final = penalized; book = secondBook
+  cleared <- disputed False
+  _ <- CT.as f f.owner do
+    exerciseCmd current OutcomiaFactory_SettleMultiMarket with
+      actor = f.owner; final = cleared; book = secondBook
+  live <- liveOf f
+  live === []
+
+test_only_club_factories_count_live_markets : Script ()
+test_only_club_factories_count_live_markets = script do
+  f <- FT.setup
+  created <- FT.createAs f (FT.iface f.factory) f.admin (FT.standardTerms (FT.asset f))
+  Some factory <- queryContractId (FT.asset f).operator (fromInterfaceContractId @OutcomiaMarketFactory created.factory)
+  factory.live === []
