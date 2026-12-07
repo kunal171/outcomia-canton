@@ -13,8 +13,17 @@ data Outcome = Yes | No
 data OrderSide = Buy | Sell deriving (Eq, Show)
 
 -- | Closed is an administrative trading stop, not an outcome or a payout.
--- There is no reopen transition. Resolution proposals use a separate contract.
-data MarketStatus = Draft | Open | Closed
+-- There is no reopen transition. Paused is a live market's temporary stop
+-- (Solana's `Frozen`): admins and live operators reopen it once its book is
+-- empty. Resolution proposals use a separate contract.
+data MarketStatus = Draft | Open | Closed | Paused
+  deriving (Eq, Show)
+
+-- | A GameDay live market's match ID in the live feed (API-Football, or ESPN
+-- on devnet) and the admin who registered it.
+data LiveFixture = LiveFixture with
+    fixtureId : Int
+    registeredBy : Party
   deriving (Eq, Show)
 
 -- | Identify an asset by issuer/admin and instrument ID, never by ticker alone.

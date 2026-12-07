@@ -13,6 +13,7 @@ import Splice.Api.Token.MetadataV1 (ExtraArgs)
 import Outcomia.Custody
 import Outcomia.DisputeSettings
 import Outcomia.Holdings (MarketHolding)
+import Outcomia.Live (LiveAuthority, checkLive, liveSeconds)
 import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Types
 import Canton.MarketFactory (FactoryRef)
@@ -48,10 +49,43 @@ template ResolutionProposal
     disputeWindowSeconds : Int
     -- | Holders can dispute until this time; finalization waits for it.
     disputeEndsAt : Time
+    -- | The market's live fixture, copied when the result is proposed.
+    live : Optional LiveFixture
   where
     signatory key.operator, creator
     observer proposedBy, fallbackObservers terms
     ensure validProposal this
+
+    -- | Live markets: an admin or live operator corrects the result (a goal
+    -- ruled out by VAR) before or after the close time, until it can be
+    -- finalized. Errors: not a live market, no live authority, the review
+    -- delay is over, the fallback took over, or nothing changes. Result: a
+    -- successor with the delay and dispute window restarted.
+    choice ResolutionProposal_LiveCorrect : ContractId ResolutionProposal
+      with
+        actor : Party
+        authority : LiveAuthority
+        replacementOutcome : ResolutionOutcome
+        replacementEvidence : ResolutionEvidence
+      controller actor
+      do
+        assertMsg "This market is not a live market" (live /= None)
+        checkLive key.operator key.protocolName actor authority
+        now <- getTime
+        assertMsg "Correction time cannot precede the current proposal" (now >= proposedAt)
+        assertMsg "Corrections stop at the current finalization time" (now < finalizableAt)
+        assertMsg "The fallback resolver has taken over this market" (primaryAt terms now)
+        assertMsg "Correction must change the outcome or evidence"
+          (replacementOutcome /= outcome || replacementEvidence /= evidence)
+        assertMsg "Proposal revision limit reached" (revision < 9223372036854775807)
+        let problems = evidenceErrors replacementEvidence
+        assertMsg (T.intercalate "; " problems) (null problems)
+        create this with
+          proposedBy = actor; outcome = replacementOutcome; evidence = replacementEvidence
+          proposedAt = now
+          finalizableAt = addRelTime now (seconds terms.resolutionDelaySeconds)
+          revision = revision + 1
+          disputeEndsAt = addRelTime now (seconds disputeWindowSeconds)
 
     -- | Inputs: active resolver, current signed roles, corrected outcome/evidence.
     -- Errors: stale/unsigned/foreign role policy, revoked or wrong resolver,
@@ -298,7 +332,12 @@ validProposal proposal = proposal.key.marketId > 0 && boundedText 64 proposal.ke
   null (termsErrors proposal.creator proposal.marketCreatedAt proposal.terms) &&
   proposal.marketCreatedAt <= proposal.openedAt && proposal.openedAt < proposal.terms.closeAt &&
   null (evidenceErrors proposal.evidence) && proposal.revision >= 0 &&
-  eligibleResolverFor proposal.key.scope proposal.creator proposal.terms proposal.proposedBy proposal.proposedAt &&
+  (eligibleResolverFor proposal.key.scope proposal.creator proposal.terms proposal.proposedBy proposal.proposedAt ||
+    (proposal.live /= None && proposal.proposedAt >= proposal.openedAt &&
+      primaryAt proposal.terms proposal.proposedAt)) &&
+  (proposal.live == None ||
+    (proposal.key.scope == None && proposal.terms.resolutionDelaySeconds <= liveSeconds &&
+      proposal.disputeWindowSeconds <= liveSeconds)) &&
   proposal.finalizableAt == addRelTime proposal.proposedAt (seconds proposal.terms.resolutionDelaySeconds) &&
   minDisputeWindowSeconds <= proposal.disputeWindowSeconds &&
   proposal.disputeWindowSeconds <= maxDisputeSeconds &&
@@ -360,6 +399,13 @@ eligibleResolver creator terms resolver now = now >= effectiveEarliest terms &&
     None -> False
     Some policy -> resolver == policy.resolver && now >= policy.availableAt &&
       (case policy.deadlineAt of None -> True; Some deadline -> now < deadline))
+
+-- | True while a market's primary resolution is open: before its fallback
+-- becomes available, or always without one. Live settling stops then.
+primaryAt : BinaryTerms -> Time -> Bool
+primaryAt terms now = case terms.fallback of
+  None -> True
+  Some policy -> now < policy.availableAt
 
 -- | Inputs: market scope, signed creator/terms, resolver and time. Result:
 -- protocol-root markets use 'eligibleResolver'. Factory markets have no

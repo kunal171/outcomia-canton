@@ -17,6 +17,8 @@ import Outcomia.Assets (AssetAdmission(..), holdingTotal, transferExact)
 import Outcomia.Fees qualified as Fees
 import Outcomia.MarketFees qualified as MarketFees
 import Outcomia.Binary
+import Outcomia.Live (LiveAuthority, checkLive)
+import Outcomia.Resolution qualified as Resolution
 import Canton.MarketFactory qualified as MF
 import Outcomia.Custody
 import Outcomia.Positions
@@ -488,6 +490,51 @@ template OrderBook
         next <- create this with orders = filter (\r -> r.order /= order) orders
         pure CancellationResult with book = next; released
 
+    -- | GameDay live: an admin or live operator cancels a resting order once
+    -- trading stops (Solana's `cancel_live_order`), refunding its owner, so a
+    -- paused market reopens without prices from before the pause. `stopped`
+    -- is the market's current record. Errors: no live authority, a record of
+    -- another market, not a live market, a market still trading, or a
+    -- foreign/unindexed order. Result: exactly the owner's own cancellation.
+    choice OrderBook_CancelLive : CancellationResult
+      with
+        actor : Party
+        authority : LiveAuthority
+        stopped : LiveStop
+        order : ContractId LimitOrder
+        balance : Optional (ContractId AssetBalance)
+        extraArgs : ExtraArgs
+      controller actor
+      do
+        checkLive key.operator key.protocolName actor authority
+        current <- fetch order
+        let reference = OrderReference current.orderId order current.outcome current.side current.price
+        assertMsg "Order does not belong to this book"
+          (current.key == key && current.vault == vault && current.instrument == terms.collateral &&
+           current.factory == factory && reference `elem` orders)
+        released <- exercise order LimitOrder_ReleaseLive with stopped; balance; extraArgs
+        next <- create this with orders = filter (\r -> r.order /= order) orders
+        pure CancellationResult with book = next; released
+
+    -- | GameDay live: an admin or live operator reopens this book's paused
+    -- live market once no order rests on it (Solana's
+    -- `resume_live_prediction`). Errors: no live authority, another market,
+    -- a resting order, or the market's own reopening errors.
+    nonconsuming choice OrderBook_ResumeLive : ContractId BinaryMarket
+      with
+        actor : Party
+        authority : LiveAuthority
+        market : ContractId BinaryMarket
+      controller actor
+      do
+        checkLive key.operator key.protocolName actor authority
+        current <- fetch market
+        assertMsg "Market does not match this order book"
+          (current.operator == key.operator && current.protocolName == key.protocolName &&
+           current.marketId == key.marketId && current.factory == key.scope)
+        assertMsg "Cancel every resting order first" (null orders)
+        exercise market Binary_LiveReopen
+
     -- | Inputs: owner, exact active order reference, optional buy refund account
     -- and registry context. Rejects: foreign/unindexed order, another owner or
     -- wrong refund account. Result: order archived, index entry removed, backing
@@ -886,6 +933,20 @@ template LimitOrder
         MF.requireExcluded policy expected owner
         releaseBacking this balance extraArgs
 
+    -- | Inputs: the stopped live market's current record, the owner's refund
+    -- account (buys) and registry context. Rejects a record of another
+    -- market, a market that is not live or still trading. Result: exact
+    -- release to the owner; the book removes the entry.
+    choice LimitOrder_ReleaseLive : ReleasedBacking
+      with
+        stopped : LiveStop
+        balance : Optional (ContractId AssetBalance)
+        extraArgs : ExtraArgs
+      controller key.operator, vault
+      do
+        requireLiveStopped key stopped
+        releaseBacking this balance extraArgs
+
     -- | Inputs: buy refund account (None for a sell), registry context.
     -- Rejects: missing/wrong account, unexpected sell account, invalid backing
     -- or missing owner/vault authority. Result: exact collateral refund or a
@@ -932,6 +993,37 @@ checkPlacement book market price quantity = do
   checkQuantity book.terms.quantityLot quantity
   assertMsg "Market active-order limit reached" (length book.orders < 128)
   assertMsg "Order sequence limit reached" (book.nextOrderId < 9223372036854775807)
+
+-- | A GameDay live market's current record, showing that trading stopped:
+-- the paused or closed market, or its proposal, dispute or final result.
+data LiveStop
+  = StoppedMarket (ContractId BinaryMarket)
+  | StoppedProposal (ContractId Resolution.ResolutionProposal)
+  | StoppedDispute (ContractId Resolution.DisputedProposal)
+  | StoppedFinal (ContractId Resolution.FinalResolution)
+  deriving (Eq, Show)
+
+-- | Inputs: a market key and a record of that market. Errors: a record of
+-- another market, a market that is not live, or one that is still trading.
+-- Every record is signed by the key's operator, so it cannot be forged.
+requireLiveStopped : MarketKey -> LiveStop -> Update ()
+requireLiveStopped key stopped = do
+  (recordKey, live, trading) <- case stopped of
+    StoppedMarket cid -> do
+      m <- fetch cid
+      pure (MarketKey m.operator m.protocolName m.marketId m.factory, m.live, m.status == Open)
+    StoppedProposal cid -> do
+      p <- fetch cid
+      pure (p.key, p.live, False)
+    StoppedDispute cid -> do
+      d <- fetch cid
+      pure (d.proposal.key, d.proposal.live, False)
+    StoppedFinal cid -> do
+      f <- fetch cid
+      pure (f.proposal.key, f.proposal.live, False)
+  assertMsg "That record is not this market's" (recordKey == key)
+  assertMsg "This market is not a live market" (live /= None)
+  assertMsg "Trading is open: pause the market first" (not trading)
 
 -- | Inputs: signed book and current market revision. Rejects changed identity,
 -- terms, closed state or cutoff. No acceptance/capacity bound applies to fills.

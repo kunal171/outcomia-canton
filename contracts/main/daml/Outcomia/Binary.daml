@@ -14,12 +14,13 @@ import Outcomia.Assets (AssetAdmission(..))
 import Splice.Api.Token.TransferInstructionV2 qualified as T
 import DA.Time (addRelTime, seconds)
 import Outcomia.DisputeSettings
+import Outcomia.Live
 import Outcomia.Resolution qualified as Resolution
 import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Types
 import Canton.MarketFactory (FactoryRef)
 import Canton.MarketFactory qualified as MF
-import DA.Optional (isSome)
+import DA.Optional (fromOptional, isSome)
 import Outcomia.Validation
 
 -- | One operator-approved protocol lineage. Discovery/services must pin its
@@ -112,6 +113,7 @@ template Protocol
           factory = None
           access = None
           disputeWindowSeconds = None
+          live = None
         pure (next, market)
 
 -- | Immutable terms plus explicit lifecycle state. Both operator and creator
@@ -136,6 +138,8 @@ template BinaryMarket
     -- | This market's own dispute window, shorter than the regular one, or
     -- `None` for the settings' window. Protocol-root markets only.
     disputeWindowSeconds : Optional Int
+    -- | Set when the creator registers it as a GameDay live market.
+    live : Optional LiveFixture
   where
     signatory operator, creator
     observer Resolution.fallbackObservers terms
@@ -151,7 +155,12 @@ template BinaryMarket
         (_, Some _) -> False) &&
       (case disputeWindowSeconds of
         None -> True
-        Some window -> factory == None && minDisputeWindowSeconds <= window && window <= maxDisputeSeconds)
+        Some window -> factory == None && minDisputeWindowSeconds <= window && window <= maxDisputeSeconds) &&
+      (case live of
+        None -> status /= Paused
+        Some fixture -> fixture.fixtureId > 0 && factory == None && access == None &&
+          terms.resolutionDelaySeconds <= liveSeconds &&
+          optional False (<= liveSeconds) disputeWindowSeconds)
 
     interface instance MF.Market for BinaryMarket where
       view = MF.MarketView with
@@ -164,6 +173,8 @@ template BinaryMarket
           Draft -> MF.Draft
           Open -> MF.Open
           Closed -> MF.Closed
+          -- The standard has no pause; trading is stopped until it reopens.
+          Paused -> MF.Closed
         access = optional MF.Public MF.Restricted access
 
     -- | Factory markets: any current admin of the issuing factory instance.
@@ -215,6 +226,7 @@ template BinaryMarket
             proposedBy = admin; outcome = Resolution.Invalid
             evidence = Resolution.voidEvidence terms; proposedAt = now
             finalizableAt = now; revision = 0; disputeWindowSeconds = 0; disputeEndsAt = now
+            live
           finalizedAt = now; dispute = None; voidedBy = Some admin
 
     -- | Factory markets: any current factory admin proposes once the earliest
@@ -249,6 +261,8 @@ template BinaryMarket
         settings <- fetchSettings disputes operator protocolName
         assertMsg "Dispute window must be 15 minutes to the regular window"
           (minDisputeWindowSeconds <= windowSeconds && windowSeconds <= settings.publicWindowSeconds)
+        assertMsg "A live market's dispute window is at most 15 minutes"
+          (live == None || windowSeconds <= liveSeconds)
         create this with disputeWindowSeconds = Some windowSeconds
 
     -- | Inputs: the current protocol revision for this operator/name.
@@ -321,6 +335,84 @@ template BinaryMarket
           (case terms.fallback of None -> False; Some policy -> policy.resolver == resolver)
         proposeResolution this disputes resolver outcome evidence
 
+    -- | GameDay live: the creator, while an active admin, makes this public
+    -- protocol-root market the live market of one fixture (Solana's
+    -- `register_live_prediction`). Errors: a factory market, a revoked
+    -- creator, a market that is not Draft or Open or is already live, a
+    -- review delay over 15 minutes, a fallback that took over, or a dispute
+    -- window over 15 minutes. Result: the same market, live; without its own
+    -- window it gets 15 minutes (or the shorter regular window).
+    choice Binary_RegisterLive : ContractId BinaryMarket
+      with
+        protocol : ContractId Protocol
+        disputes : ContractId DisputeSettings
+        fixtureId : Int
+      controller creator
+      do
+        assertMsg "Only protocol-root markets can be live" (factory == None && access == None)
+        checkCreator protocol operator protocolName creator
+        assertMsg "Only a draft or open market can be live" (status == Draft || status == Open)
+        assertMsg "This market is already live" (live == None)
+        assertMsg "The fixture ID must be positive" (fixtureId > 0)
+        assertMsg "A live market's review delay is at most 15 minutes"
+          (terms.resolutionDelaySeconds <= liveSeconds)
+        now <- getTime
+        assertMsg "The fallback resolver has taken over this market" (Resolution.primaryAt terms now)
+        settings <- fetchSettings disputes operator protocolName
+        let window = fromOptional (min liveSeconds settings.publicWindowSeconds) disputeWindowSeconds
+        assertMsg "A live market's dispute window is at most 15 minutes" (window <= liveSeconds)
+        create this with
+          live = Some LiveFixture with fixtureId; registeredBy = creator
+          disputeWindowSeconds = Some window
+
+    -- | GameDay live: an admin or live operator stops trading at once while
+    -- something on the pitch is decided (Open → Paused). Resting orders stay
+    -- until cancelled. Errors: not live, no live authority, or not Open.
+    choice Binary_LivePause : ContractId BinaryMarket
+      with
+        actor : Party
+        authority : LiveAuthority
+      controller actor
+      do
+        assertMsg "This market is not a live market" (live /= None)
+        checkLive operator protocolName actor authority
+        assertMsg "Only an open market can be paused" (status == Open)
+        create this with status = Paused
+
+    -- | GameDay live: reopens a paused market (Paused → Open). Only reached
+    -- through 'Outcomia.Orders.OrderBook_ResumeLive', which checks the live
+    -- authority and that the book is empty; the operator alone is trusted.
+    -- Errors: not paused, or the close time passed (no fallback starts
+    -- before it).
+    choice Binary_LiveReopen : ContractId BinaryMarket
+      controller operator
+      do
+        assertMsg "Only a paused market can reopen" (status == Paused)
+        now <- getTime
+        assertMsg "Trading cutoff has passed" (now < terms.closeAt)
+        create this with status = Open
+
+    -- | GameDay live: an admin or live operator stops trading and proposes the
+    -- result in one step, before or after the close time (Solana's
+    -- `settle_live_prediction`). The operator finalizes it after the review
+    -- delay and dispute window, both at most 15 minutes. Errors: not live, no
+    -- live authority, a never-opened market, a fallback that took over, or
+    -- invalid evidence.
+    choice Binary_SettleLive : ContractId Resolution.ResolutionProposal
+      with
+        actor : Party
+        authority : LiveAuthority
+        disputes : ContractId DisputeSettings
+        outcome : Resolution.ResolutionOutcome
+        evidence : Resolution.ResolutionEvidence
+      controller actor
+      do
+        assertMsg "This market is not a live market" (live /= None)
+        checkLive operator protocolName actor authority
+        now <- getTime
+        assertMsg "The fallback resolver has taken over this market" (Resolution.primaryAt terms now)
+        newProposal False this disputes actor outcome evidence
+
     -- | Inputs: none. Rejects: other callers or non-Draft state. Result: a Closed
     -- draft marked cancelled. Removed creators can abandon unused drafts without
     -- needing admin reinstatement. This grants no rights over future user funds.
@@ -380,7 +472,12 @@ checkCreator protocol operator protocolName creator = do
 -- resolvable merely by giving its closure reason the same text as a formerly
 -- open market.
 proposeResolution : BinaryMarket -> ContractId DisputeSettings -> Party -> Resolution.ResolutionOutcome -> Resolution.ResolutionEvidence -> Update (ContractId Resolution.ResolutionProposal)
-proposeResolution market disputes resolver outcome evidence = do
+proposeResolution = newProposal True
+
+-- | 'proposeResolution', optionally without the resolver's window: a live
+-- settle comes from an admin or live operator, before or after the close.
+newProposal : Bool -> BinaryMarket -> ContractId DisputeSettings -> Party -> Resolution.ResolutionOutcome -> Resolution.ResolutionEvidence -> Update (ContractId Resolution.ResolutionProposal)
+newProposal checkWindow market disputes resolver outcome evidence = do
   settings <- fetchSettings disputes market.operator market.protocolName
   let window = windowFor settings (isSome market.factory) market.disputeWindowSeconds
   opened <- case market.openedAt of
@@ -388,7 +485,7 @@ proposeResolution market disputes resolver outcome evidence = do
     None -> abort "Only a previously opened market can propose resolution"
   now <- getTime
   assertMsg "Resolver is outside its agreed resolution window"
-    (Resolution.eligibleResolverFor market.factory market.creator market.terms resolver now)
+    (not checkWindow || Resolution.eligibleResolverFor market.factory market.creator market.terms resolver now)
   let problems = Resolution.evidenceErrors evidence
   assertMsg (T.intercalate "; " problems) (null problems)
   create Resolution.ResolutionProposal with
@@ -399,3 +496,4 @@ proposeResolution market disputes resolver outcome evidence = do
     revision = 0
     disputeWindowSeconds = window
     disputeEndsAt = addRelTime now (seconds window)
+    live = market.live

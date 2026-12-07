@@ -1,0 +1,466 @@
+-- | GameDay live markets: live operators, registration, pausing, live
+-- cancellation, reopening, and settling and correcting before the close.
+-- Mirrors Solana's `live_markets`.
+module Outcomia.LiveTest where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Time (addRelTime, seconds)
+import Outcomia.Binary
+import Outcomia.Custody
+import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeSettings
+import Outcomia.Fees qualified as Fees
+import Outcomia.Fixtures (termsFor)
+import Outcomia.Holdings (MarketHolding)
+import Outcomia.Live
+import Outcomia.Orders
+import Outcomia.OrdersTest qualified as O
+import Outcomia.Positions
+import Outcomia.PositionsTest qualified as P
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Resolution
+import Outcomia.ResolutionTest qualified as R
+import Outcomia.TokenHarness
+import Outcomia.Types
+import Splice.Api.Token.HoldingV2 qualified as H
+
+data Fixture = Fixture with
+    orders : O.Fixture
+    settings : ContractId DisputeSettings
+    desk : ContractId LiveOperators
+    bot : Party
+  deriving (Eq, Show)
+
+operatorOf : Fixture -> Party
+operatorOf f = f.orders.positions.custody.asset.operator
+
+aliceOf : Fixture -> Party
+aliceOf f = f.orders.positions.custody.asset.alice
+
+marketOf : Fixture -> ContractId BinaryMarket
+marketOf f = f.orders.positions.market
+
+viewers : Fixture -> [Party]
+viewers f = [operatorOf f, f.orders.positions.custody.vault, f.orders.positions.custody.asset.issuer, aliceOf f]
+
+asBot : Fixture -> Commands b -> Script b
+asBot f = submit (actAs f.bot <> readAs (viewers f))
+
+botFails : Fixture -> Commands b -> Script ()
+botFails f = submitMustFail (actAs f.bot <> readAs (viewers f))
+
+aliceFails : Fixture -> Commands b -> Script ()
+aliceFails f = submitMustFail (actAs (aliceOf f) <> readAs (viewers f))
+
+-- | The bot's authority as a live operator.
+asOperator : Fixture -> LiveAuthority
+asOperator f = AsLiveOperator f.desk
+
+-- | The protocol-root roles that make a party an admin.
+rolesOf : Fixture -> ContractId Roles.ProtocolRoles
+rolesOf f = toInterfaceContractId f.orders.positions.protocol
+
+withMarket : Fixture -> ContractId BinaryMarket -> Fixture
+withMarket f market = withPositions f (f.orders.positions with market)
+
+withPositions : Fixture -> P.Fixture -> Fixture
+withPositions f positions = f with orders = (f.orders with positions)
+
+-- | Live terms: the fixtures' market with a 10-minute review delay.
+liveTerms : Fixture -> BinaryTerms
+liveTerms f = (termsFor f.orders.positions.custody.asset.issuer f.orders.positions.custody.asset.now) with
+  resolutionDelaySeconds = 600
+
+-- | An open protocol-root market with a 10-minute review delay, its reserve
+-- and book, Alice's funded account, 2-hour regular dispute windows and one
+-- live operator, the match bot.
+setupWith : (BinaryTerms -> BinaryTerms) -> Script Fixture
+setupWith change = script do
+  custody <- C.setupWithPrecision Good 6
+  let a = custody.asset
+  funded <- C.deposit custody custody.balance 5.0 [toInterfaceContractId @H.Holding a.input]
+  (protocol, draft) <- submit a.operator do
+    exerciseCmd a.protocol Protocol_CreateBinary with
+      creator = a.operator
+      terms = change ((termsFor a.issuer a.now) with resolutionDelaySeconds = 600)
+  root <- submit [a.operator, custody.vault] do
+    createCmd PositionRegistry with operator = a.operator; vault = custody.vault; protocolName = "outcomia"; marketIds = []
+  (registry, reserve) <- submit a.operator do
+    exerciseCmd root PositionRegistry_CreateReserve with creator = a.operator; protocol; market = draft; admission = a.admission
+  market <- submit a.operator do exerciseCmd draft Binary_Open with protocol
+  orderRoot <- submit [a.operator, custody.vault] do
+    createCmd OrderRegistry with operator = a.operator; vault = custody.vault; protocolName = "outcomia"; marketIds = []
+  (orderRegistry, book) <- submit a.operator do
+    exerciseCmd orderRoot OrderRegistry_CreateBook with creator = a.operator; protocol; market; reserve; admission = a.admission
+  treasury <- allocateParty "LiveTreasury"
+  bot <- allocateParty "MatchBot"
+  settings <- submit a.operator do
+    createCmd DisputeSettings with
+      operator = a.operator; protocolName = "outcomia"; vault = custody.vault
+      publicWindowSeconds = 7200; factoryWindowSeconds = 7200; bondUnits = 1
+      rulingSeconds = 86400; extensionSeconds = 86400; treasury; readers = [a.alice, bot]
+  empty <- submit a.operator do
+    createCmd LiveOperators with operator = a.operator; protocolName = "outcomia"; liveOperators = []
+  desk <- submit a.operator do
+    exerciseCmd empty LiveOperators_Add with
+      admin = a.operator; roles = toInterfaceContractId protocol; party = bot
+  let positions = P.Fixture with
+        custody; protocol; draft; market; registry; reserve; balance = funded.balance
+  pure Fixture with
+    orders = O.Fixture with positions; registry = orderRegistry; book
+    settings; desk; bot
+
+setup : Script Fixture
+setup = setupWith identity
+
+registerAs : Fixture -> ContractId BinaryMarket -> Int -> Commands (ContractId BinaryMarket)
+registerAs f market fixtureId = exerciseCmd market Binary_RegisterLive with
+  protocol = f.orders.positions.protocol; disputes = f.settings; fixtureId
+
+-- | The fixture's market, registered as live.
+register : Fixture -> Script Fixture
+register f = do
+  live <- submit (operatorOf f) do registerAs f (marketOf f) 1035023
+  pure (withMarket f live)
+
+-- | Alice's YES buy at 0.40 on a market's book.
+buyOn : Fixture -> ContractId BinaryMarket -> ContractId OrderBook -> ContractId AssetBalance -> Int -> Commands PlacementResult
+buyOn f market book balance quantity = exerciseCmd book OrderBook_PlaceBuy with
+  owner = aliceOf f; market; balance; outcome = Yes; price = 0.40; quantity
+  extraArgs = C.registryContext; feePolicy = f.orders.positions.protocol
+  expectedFeeRevision = 0; expectedFeeTerms = Fees.FeeTerms 0 6; eligibility = None
+
+asAlice : Fixture -> Commands b -> Script b
+asAlice f = submit (actAs (aliceOf f) <> readAs (viewers f))
+
+-- | The bot cancels a placed order, refunding into Alice's current balance.
+cancelLive : Fixture -> LiveStop -> ContractId OrderBook -> PlacementResult -> Optional (ContractId AssetBalance) -> Commands CancellationResult
+cancelLive f stopped book placed balance = exerciseCmd book OrderBook_CancelLive with
+  actor = f.bot; authority = asOperator f; stopped; order = placed.order
+  balance; extraArgs = C.registryContext
+
+settleAs : Fixture -> Party -> LiveAuthority -> ResolutionOutcome -> Commands (ContractId ResolutionProposal)
+settleAs f actor authority outcome = exerciseCmd (marketOf f) Binary_SettleLive with
+  actor; authority; disputes = f.settings; outcome; evidence = R.validEvidence
+
+-- | Another open market of the same deployment with its own book; not live.
+secondMarket : Fixture -> Script (ContractId BinaryMarket, ContractId OrderBook, Fixture)
+secondMarket f = do
+  let p = f.orders.positions
+      a = p.custody.asset
+  (protocol, draft) <- submit a.operator do
+    exerciseCmd p.protocol Protocol_CreateBinary with creator = a.operator; terms = liveTerms f
+  (registry, reserve) <- submit a.operator do
+    exerciseCmd p.registry PositionRegistry_CreateReserve with
+      creator = a.operator; protocol; market = draft; admission = a.admission
+  market <- submit a.operator do exerciseCmd draft Binary_Open with protocol
+  (orderRegistry, book) <- submit a.operator do
+    exerciseCmd f.orders.registry OrderRegistry_CreateBook with
+      creator = a.operator; protocol; market; reserve; admission = a.admission
+  let positions = p with protocol; registry
+      updated = f with orders = (f.orders with registry = orderRegistry; positions)
+  pure (market, book, updated)
+
+test_admins_name_live_operators : Script ()
+test_admins_name_live_operators = script do
+  f <- setup
+  let op = operatorOf f
+      alice = aliceOf f
+      roles = rolesOf f
+  Some desk <- queryContractId op f.desk
+  desk.liveOperators === [f.bot]
+  -- Only protocol admins add or remove operators, each once.
+  aliceFails f do exerciseCmd f.desk LiveOperators_Add with admin = alice; roles; party = alice
+  submitMustFail op do exerciseCmd f.desk LiveOperators_Add with admin = op; roles; party = f.bot
+  submitMustFail op do exerciseCmd f.desk LiveOperators_Remove with admin = op; roles; party = alice
+  aliceFails f do exerciseCmd f.desk LiveOperators_Remove with admin = alice; roles; party = f.bot
+  f <- register f
+  -- Admins run live markets with their roles; others never do.
+  aliceFails f do exerciseCmd (marketOf f) Binary_LivePause with actor = alice; authority = AsAdmin roles
+  aliceFails f do exerciseCmd (marketOf f) Binary_LivePause with actor = alice; authority = asOperator f
+  -- Another protocol's operator list does not count.
+  elsewhere <- submit op do
+    createCmd LiveOperators with operator = op; protocolName = "elsewhere"; liveOperators = [f.bot]
+  botFails f do exerciseCmd (marketOf f) Binary_LivePause with actor = f.bot; authority = AsLiveOperator elsewhere
+  removed <- submit op do exerciseCmd f.desk LiveOperators_Remove with admin = op; roles; party = f.bot
+  Some after <- queryContractId op removed
+  after.liveOperators === []
+  botFails f do exerciseCmd (marketOf f) Binary_LivePause with actor = f.bot; authority = AsLiveOperator removed
+  paused <- submit op do exerciseCmd (marketOf f) Binary_LivePause with actor = op; authority = AsAdmin roles
+  Some market <- queryContractId op paused
+  market.status === Paused
+
+test_creators_register_live_markets : Script ()
+test_creators_register_live_markets = script do
+  f <- setup
+  let op = operatorOf f
+      p = f.orders.positions
+  submitMustFail op do registerAs f (marketOf f) 0
+  live <- submit op do registerAs f (marketOf f) 1035023
+  Some market <- queryContractId op live
+  market.live === Some LiveFixture with fixtureId = 1035023; registeredBy = op
+  -- Without its own window, a live market gets 15 minutes.
+  market.disputeWindowSeconds === Some 900
+  submitMustFail op do registerAs f live 1035023
+  -- Its window stays at most 15 minutes.
+  submitMustFail op do
+    exerciseCmd live Binary_SetDisputeWindow with protocol = p.protocol; disputes = f.settings; windowSeconds = 1800
+  _ <- submit op do
+    exerciseCmd live Binary_SetDisputeWindow with protocol = p.protocol; disputes = f.settings; windowSeconds = 900
+  -- A draft can be live; a review delay over 15 minutes, a closed market or
+  -- a window over 15 minutes cannot.
+  (protocol, draft) <- submit op do
+    exerciseCmd p.protocol Protocol_CreateBinary with creator = op; terms = liveTerms f
+  let f2 = withPositions f (p with protocol)
+  _ <- submit op do registerAs f2 draft 7
+  (protocol, slow) <- submit op do
+    exerciseCmd protocol Protocol_CreateBinary with
+      creator = op; terms = (liveTerms f) with resolutionDelaySeconds = 901
+  let f3 = withPositions f (p with protocol)
+  submitMustFail op do registerAs f3 slow 8
+  (protocol, wide) <- submit op do
+    exerciseCmd protocol Protocol_CreateBinary with creator = op; terms = liveTerms f
+  let f4 = withPositions f (p with protocol)
+  wide <- submit op do
+    exerciseCmd wide Binary_SetDisputeWindow with protocol; disputes = f.settings; windowSeconds = 1800
+  submitMustFail op do registerAs f4 wide 9
+  (protocol, plain) <- submit op do
+    exerciseCmd protocol Protocol_CreateBinary with creator = op; terms = liveTerms f
+  let f5 = withPositions f (p with protocol)
+  opened <- submit op do exerciseCmd plain Binary_Open with protocol
+  closed <- submit op do exerciseCmd opened Binary_Close with protocol; reason = "Match abandoned"
+  submitMustFail op do registerAs f5 closed 9
+  -- The registering admin is the creator; one who is no longer an admin
+  -- cannot register.
+  admins <- submit op do
+    exerciseCmd protocol Protocol_SetAdmins with replacementAdmins = [op, aliceOf f]
+  (protocol, first) <- submit (actAs (aliceOf f) <> readAs op) do
+    exerciseCmd admins Protocol_CreateBinary with creator = aliceOf f; terms = liveTerms f
+  (protocol, hers) <- submit (actAs (aliceOf f) <> readAs op) do
+    exerciseCmd protocol Protocol_CreateBinary with creator = aliceOf f; terms = liveTerms f
+  registered <- submit (actAs (aliceOf f) <> readAs (viewers f)) do
+    exerciseCmd first Binary_RegisterLive with protocol; disputes = f.settings; fixtureId = 10
+  Some theirs <- queryContractId op registered
+  theirs.live === Some LiveFixture with fixtureId = 10; registeredBy = aliceOf f
+  revoked <- submit op do exerciseCmd protocol Protocol_SetAdmins with replacementAdmins = [op]
+  submitMustFail (actAs (aliceOf f) <> readAs (viewers f)) do
+    exerciseCmd hers Binary_RegisterLive with protocol = revoked; disputes = f.settings; fixtureId = 10
+
+test_live_operators_pause_clear_and_reopen : Script ()
+test_live_operators_pause_clear_and_reopen = script do
+  f <- setup >>= register
+  let op = operatorOf f
+      p = f.orders.positions
+      resume book market actor = exerciseCmd book OrderBook_ResumeLive with
+        actor; authority = asOperator f; market
+  placed <- asAlice f do buyOn f (marketOf f) f.orders.book p.balance 3
+  -- Orders are cleared only once trading stops.
+  botFails f do cancelLive f (StoppedMarket (marketOf f)) placed.book placed placed.balance
+  paused <- asBot f do exerciseCmd (marketOf f) Binary_LivePause with actor = f.bot; authority = asOperator f
+  Some market <- queryContractId op paused
+  market.status === Paused
+  botFails f do exerciseCmd paused Binary_LivePause with actor = f.bot; authority = asOperator f
+  Some balance <- pure placed.balance
+  -- Nobody trades while it is paused.
+  aliceFails f do buyOn f paused placed.book balance 1
+  -- An order from before the pause blocks reopening.
+  botFails f do resume placed.book paused f.bot
+  aliceFails f do
+    exerciseCmd placed.book OrderBook_CancelLive with
+      actor = aliceOf f; authority = asOperator f; stopped = StoppedMarket paused
+      order = placed.order; balance = placed.balance; extraArgs = C.registryContext
+  cleared <- asBot f do cancelLive f (StoppedMarket paused) placed.book placed placed.balance
+  refund <- O.requireReleasedBalance cleared
+  account <- C.loadAccount p.custody refund
+  account.available === 5.0
+  Some book <- queryContractId op cleared.book
+  book.orders === []
+  -- Only admins and live operators reopen it, through its own book.
+  aliceFails f do resume cleared.book paused (aliceOf f)
+  (_, otherBook, f) <- secondMarket f
+  botFails f do resume otherBook paused f.bot
+  reopened <- asBot f do resume cleared.book paused f.bot
+  Some market <- queryContractId op reopened
+  market.status === Open
+  botFails f do resume cleared.book reopened f.bot
+  again <- asAlice f do buyOn f reopened cleared.book refund 1
+  -- After the close it can pause, but never reopens.
+  paused <- asBot f do exerciseCmd reopened Binary_LivePause with actor = f.bot; authority = asOperator f
+  emptied <- asBot f do cancelLive f (StoppedMarket paused) again.book again again.balance
+  setTime market.terms.closeAt
+  botFails f do resume emptied.book paused f.bot
+
+test_live_cancellation_needs_this_stopped_live_market : Script ()
+test_live_cancellation_needs_this_stopped_live_market = script do
+  f <- setup
+  let op = operatorOf f
+      p = f.orders.positions
+  -- This market stays a plain market; the other one is live and paused.
+  (other, otherBook, g) <- secondMarket f
+  other <- submit op do registerAs g other 77
+  mine <- asAlice g do buyOn g (marketOf g) g.orders.book p.balance 1
+  Some balance <- pure mine.balance
+  theirs <- asAlice g do buyOn g other otherBook balance 1
+  paused <- asBot g do exerciseCmd other Binary_LivePause with actor = g.bot; authority = asOperator g
+  -- Another book's order, though its own market is live and paused.
+  botFails g do cancelLive g (StoppedMarket paused) mine.book theirs theirs.balance
+  -- This book's order with another market's record.
+  botFails g do cancelLive g (StoppedMarket paused) mine.book mine theirs.balance
+  -- A stopped market that is not live.
+  closed <- submit op do
+    exerciseCmd (marketOf g) Binary_Close with protocol = g.orders.positions.protocol; reason = "Postponed"
+  botFails g do cancelLive g (StoppedMarket closed) mine.book mine theirs.balance
+  -- No live authority.
+  submitMustFail (actAs (aliceOf g) <> readAs (viewers g)) do
+    exerciseCmd theirs.book OrderBook_CancelLive with
+      actor = aliceOf g; authority = AsAdmin (rolesOf g); stopped = StoppedMarket paused
+      order = theirs.order; balance = theirs.balance; extraArgs = C.registryContext
+  _ <- asBot g do cancelLive g (StoppedMarket paused) theirs.book theirs theirs.balance
+  pure ()
+
+test_live_markets_settle_and_correct_before_the_close : Script ()
+test_live_markets_settle_and_correct_before_the_close = script do
+  f <- setup >>= register
+  let op = operatorOf f
+      p = f.orders.positions
+  first <- asAlice f do buyOn f (marketOf f) f.orders.book p.balance 1
+  Some balance <- pure first.balance
+  second <- asAlice f do buyOn f (marketOf f) first.book balance 1
+  Some balance <- pure second.balance
+  third <- asAlice f do buyOn f (marketOf f) second.book balance 1
+  Some balance <- pure third.balance
+  split <- submit (actAs (aliceOf f) <> readAs (viewers f)) do
+    exerciseCmd p.reserve MarketReserve_Split with
+      owner = aliceOf f; market = marketOf f; balance; quantity = 1
+      extraArgs = C.registryContext; eligibility = None
+  Some market <- queryContractId op (marketOf f)
+  -- Only admins and live operators settle, while trading is still open.
+  aliceFails f do settleAs f (aliceOf f) (asOperator f) YesWins
+  proposal <- asBot f do settleAs f f.bot (asOperator f) YesWins
+  Some value <- queryContractId op proposal
+  value.live === market.live
+  value.proposedBy === f.bot
+  value.disputeWindowSeconds === 900
+  value.finalizableAt === addRelTime value.proposedAt (seconds 600)
+  assert (value.proposedAt < market.terms.closeAt)
+  -- Resting orders are cleared against the proposal.
+  cleared <- asBot f do cancelLive f (StoppedProposal proposal) third.book first (Some split.balance)
+  refund <- O.requireReleasedBalance cleared
+  -- Corrections: live operators and admins, only with a change.
+  let correct actor authority outcome = exerciseCmd proposal ResolutionProposal_LiveCorrect with
+        actor; authority; replacementOutcome = outcome; replacementEvidence = R.validEvidence
+  aliceFails f do correct (aliceOf f) (asOperator f) NoWins
+  botFails f do correct f.bot (asOperator f) YesWins
+  -- The usual correction still waits for the close.
+  submitMustFail op do
+    exerciseCmd proposal ResolutionProposal_Correct with
+      resolver = op; roles = rolesOf f; replacementOutcome = NoWins; replacementEvidence = R.validEvidence
+  passTime (seconds 60)
+  corrected <- submit op do correct op (AsAdmin (rolesOf f)) NoWins
+  now <- getTime
+  Some value <- queryContractId op corrected
+  value.outcome === NoWins
+  value.revision === 1
+  value.proposedBy === op
+  value.proposedAt === now
+  value.finalizableAt === addRelTime now (seconds 600)
+  value.disputeEndsAt === addRelTime now (seconds 900)
+  -- A holder disputes it; orders are cleared against the dispute too.
+  opened <- submit (actAs (aliceOf f) <> readAs (viewers f)) do
+    exerciseCmd corrected ResolutionProposal_Dispute with
+      disputer = aliceOf f; settings = f.settings
+      holding = toInterfaceContractId @MarketHolding split.position
+      balance = refund; extraArgs = C.registryContext
+  _ <- asBot f do cancelLive f (StoppedDispute opened.dispute) cleared.book second (Some opened.balance)
+  pure ()
+
+test_live_results_finalize_after_fifteen_minutes : Script ()
+test_live_results_finalize_after_fifteen_minutes = script do
+  f <- setup >>= register
+  let op = operatorOf f
+      p = f.orders.positions
+  placed <- asAlice f do buyOn f (marketOf f) f.orders.book p.balance 1
+  paused <- asBot f do exerciseCmd (marketOf f) Binary_LivePause with actor = f.bot; authority = asOperator f
+  -- A paused market settles as well.
+  proposal <- asBot (withMarket f paused) do settleAs (withMarket f paused) f.bot (asOperator f) YesWins
+  Some value <- queryContractId op proposal
+  setTime value.finalizableAt
+  botFails f do
+    exerciseCmd proposal ResolutionProposal_LiveCorrect with
+      actor = f.bot; authority = asOperator f; replacementOutcome = NoWins; replacementEvidence = R.validEvidence
+  setTime value.disputeEndsAt
+  final <- submit op do exerciseCmd proposal ResolutionProposal_Finalize
+  Some result <- queryContractId op final
+  result.proposal.live === value.live
+  _ <- asBot f do cancelLive f (StoppedFinal final) placed.book placed placed.balance
+  pure ()
+
+test_live_settling_stops_when_the_fallback_takes_over : Script ()
+test_live_settling_stops_when_the_fallback_takes_over = script do
+  f <- setup
+  let op = operatorOf f
+      terms = liveTerms f
+      fallback = FallbackPolicy with resolver = aliceOf f; availableAt = terms.closeAt; deadlineAt = None
+      create f = do
+        (protocol, draft) <- submit op do
+          exerciseCmd f.orders.positions.protocol Protocol_CreateBinary with
+            creator = op; terms = terms with fallback = Some fallback
+        pure (draft, withPositions f (f.orders.positions with protocol))
+      openLive f = do
+        (draft, g) <- create f
+        live <- submit op do registerAs g draft 12
+        opened <- submit op do exerciseCmd live Binary_Open with protocol = g.orders.positions.protocol
+        pure (withMarket g opened)
+  g <- openLive f
+  h <- openLive g
+  (late, k) <- create h
+  -- Until the fallback starts, a live result can be proposed after the close.
+  setTime (addRelTime terms.closeAt (seconds (-1)))
+  early <- asBot g do settleAs g g.bot (asOperator g) YesWins
+  setTime terms.closeAt
+  botFails h do settleAs h h.bot (asOperator h) YesWins
+  botFails g do
+    exerciseCmd early ResolutionProposal_LiveCorrect with
+      actor = g.bot; authority = asOperator g; replacementOutcome = NoWins; replacementEvidence = R.validEvidence
+  submitMustFail op do registerAs k late 13
+
+test_markets_that_are_not_live_reject_live_choices : Script ()
+test_markets_that_are_not_live_reject_live_choices = script do
+  f <- setup
+  let op = operatorOf f
+  botFails f do exerciseCmd (marketOf f) Binary_LivePause with actor = f.bot; authority = asOperator f
+  botFails f do settleAs f f.bot (asOperator f) YesWins
+  submitMustFail op do exerciseCmd (marketOf f) Binary_LivePause with actor = op; authority = AsAdmin (rolesOf f)
+  proposal <- do
+    Some market <- queryContractId op (marketOf f)
+    setTime market.terms.closeAt
+    -- Its creator, an admin, proposes the usual way, not as a live result.
+    submitMustFail op do settleAs f op (AsAdmin (rolesOf f)) YesWins
+    submit op do
+      exerciseCmd (marketOf f) Binary_ProposeResolution with
+        protocol = f.orders.positions.protocol; disputes = f.settings; outcome = YesWins; evidence = R.validEvidence
+  botFails f do
+    exerciseCmd proposal ResolutionProposal_LiveCorrect with
+      actor = f.bot; authority = asOperator f; replacementOutcome = NoWins; replacementEvidence = R.validEvidence
+  -- Not even its creator corrects it through the live choice.
+  submitMustFail op do
+    exerciseCmd proposal ResolutionProposal_LiveCorrect with
+      actor = op; authority = AsAdmin (rolesOf f); replacementOutcome = NoWins; replacementEvidence = R.validEvidence
+  Some value <- queryContractId op proposal
+  value.live === None
+
+test_voided_live_markets_keep_their_fixture : Script ()
+test_voided_live_markets_keep_their_fixture = script do
+  f <- setup >>= register
+  let op = operatorOf f
+  ruler <- allocateParty "LiveRuler"
+  admins <- submit op do
+    exerciseCmd f.orders.positions.protocol Protocol_SetAdmins with replacementAdmins = [op, ruler]
+  Some market <- queryContractId op (marketOf f)
+  setTime (strandedAt market.terms)
+  final <- submit (actAs ruler <> readAs (viewers f)) do
+    exerciseCmd (marketOf f) Binary_VoidStranded with
+      admin = ruler; roles = toInterfaceContractId admins; scopeRoles = None
+  Some value <- queryContractId op final
+  value.proposal.live === market.live
