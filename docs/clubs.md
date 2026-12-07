@@ -89,7 +89,8 @@ These match Solana's club rules
 
 | Rule | Canton |
 | --- | --- |
-| Type | `PrivateClub` or `PublicClub`, fixed at creation; only public clubs can be listed |
+| Type | `PrivateClub` or `PublicClub`; only public clubs can be listed |
+| Switching type | `Club_SetKind` (owner); the member cap follows the registry's current rules. Becoming private needs at most the private cap and drops the listing and pending join requests. Unlike Solana, no security deposit is paid or refunded. |
 | Member caps | `publicMemberCap` / `privateMemberCap`, capped at 256 until membership moves to per-member contracts; every join path checks the cap |
 | Admin cap | `maxClubAdmins` (owner included), checked on promotion and ownership transfer |
 | Owned clubs | `ClubRegistry.owned`; creation and `ClubRegistry_AcceptOwnership` are refused at `maxOwnedClubs` |
