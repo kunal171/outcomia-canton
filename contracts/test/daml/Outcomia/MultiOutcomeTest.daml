@@ -4,14 +4,16 @@ module Outcomia.MultiOutcomeTest where
 
 import Canton.MarketFactory qualified as MF
 import DA.Assert ((===))
-import DA.Time (addRelTime, hours)
+import DA.Time (addRelTime, hours, minutes, seconds)
 import Daml.Script
 import Splice.Api.Token.HoldingV2 qualified as H
 import Outcomia.AssetTransferTest qualified as A
 import Outcomia.Custody (AssetBalance(..))
 import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeSettings (DisputeSettings)
 import Outcomia.Factory
 import Outcomia.FactoryTest qualified as FT
+import Outcomia.Fixtures (disputeSettings)
 import Outcomia.MultiOutcome
 import Outcomia.Resolution (ResolutionEvidence(..))
 import Outcomia.Types
@@ -34,12 +36,14 @@ data Market = Market with
     factory : ContractId OutcomiaMarketFactory
     reserve : ContractId MultiReserve
     balance : ContractId AssetBalance
+    disputes : ContractId DisputeSettings
   deriving (Eq, Show)
 
 reads : FT.Fixture -> [Party]
 reads f = let a = FT.asset f in [a.operator, a.issuer, f.custody.vault]
 
--- | Alice funds 5 units and a 4-outcome market is created.
+-- | Alice funds 5 units and a 4-outcome market is created. Proposals get
+-- the fixtures' 15-minute dispute window.
 open : Script Market
 open = script do
   f <- FT.setup
@@ -47,10 +51,11 @@ open = script do
   funded <- C.deposit f.custody f.custody.balance 5.0 [toInterfaceContractId @H.Holding a.input]
   created <- FT.createAs f (FT.iface f.factory) f.admin (fourTerms a)
   [(reserve, _)] <- query @MultiReserve f.custody.vault
+  disputes <- disputeSettings a.operator f.custody.vault a.issuer []
   pure Market with
     f; market = fromInterfaceContractId created.market
     factory = fromInterfaceContractId created.factory
-    reserve; balance = funded.balance
+    reserve; balance = funded.balance; disputes
 
 split : Market -> Int -> Script MultiSplitResult
 split m quantity = submit (actAs (FT.asset m.f).alice <> readAs (reads m.f)) do
@@ -65,7 +70,8 @@ settle m reserve result = do
   setTime (addRelTime a.now (hours 25))
   proposal <- submit (actAs m.f.admin <> readAs a.operator) do
     exerciseCmd m.market Multi_Propose with
-      actor = m.f.admin; roles = FT.factoryRoles m.factory; result; evidence = proofDoc
+      actor = m.f.admin; roles = FT.factoryRoles m.factory; disputes = m.disputes; result
+      evidence = proofDoc
   setTime (addRelTime a.now (hours 27))
   final <- submit a.operator do exerciseCmd proposal MultiProposal_Finalize
   submit (actAs a.operator <> readAs (reads m.f)) do
@@ -143,21 +149,31 @@ test_admins_resolve_with_corrections = script do
   m <- open
   let a = FT.asset m.f
       roles = FT.factoryRoles m.factory
+      disputes = m.disputes
   -- Too early, out of range, or not a factory admin.
   submitMustFail (actAs m.f.admin <> readAs a.operator) do
-    exerciseCmd m.market Multi_Propose with actor = m.f.admin; roles; result = Winner 1; evidence = proofDoc
+    exerciseCmd m.market Multi_Propose with actor = m.f.admin; roles; disputes; result = Winner 1; evidence = proofDoc
   setTime (addRelTime a.now (hours 25))
   submitMustFail (actAs m.f.admin <> readAs a.operator) do
-    exerciseCmd m.market Multi_Propose with actor = m.f.admin; roles; result = Winner 4; evidence = proofDoc
+    exerciseCmd m.market Multi_Propose with actor = m.f.admin; roles; disputes; result = Winner 4; evidence = proofDoc
   submitMustFail (actAs m.f.outsider <> readAs a.operator) do
-    exerciseCmd m.market Multi_Propose with actor = m.f.outsider; roles; result = Winner 1; evidence = proofDoc
+    exerciseCmd m.market Multi_Propose with actor = m.f.outsider; roles; disputes; result = Winner 1; evidence = proofDoc
   proposal <- submit (actAs m.f.secondAdmin <> readAs a.operator) do
-    exerciseCmd m.market Multi_Propose with actor = m.f.secondAdmin; roles; result = Winner 1; evidence = proofDoc
+    exerciseCmd m.market Multi_Propose with actor = m.f.secondAdmin; roles; disputes; result = Winner 1; evidence = proofDoc
+  Some pending <- queryContractId a.operator proposal
+  pending.disputeWindowSeconds === 900
+  pending.disputeEndsAt === addRelTime pending.proposedAt (seconds 900)
   submitMustFail a.operator do exerciseCmd proposal MultiProposal_Finalize
+  -- A correction restarts the review delay and the dispute window.
+  setTime (addRelTime (addRelTime a.now (hours 25)) (minutes 30))
   corrected <- submit (actAs m.f.admin <> readAs [a.operator, m.f.secondAdmin]) do
     exerciseCmd proposal MultiProposal_Correct with
       resolver = m.f.admin; roles; replacementResult = Winner 2; replacementEvidence = proofDoc
+  Some restarted <- queryContractId a.operator corrected
+  restarted.disputeEndsAt === addRelTime (addRelTime a.now (hours 25)) (minutes 45)
   setTime (addRelTime a.now (hours 26))
+  submitMustFail a.operator do exerciseCmd corrected MultiProposal_Finalize
+  setTime (addRelTime (addRelTime a.now (hours 26)) (minutes 30))
   final <- submit a.operator do exerciseCmd corrected MultiProposal_Finalize
   Some value <- queryContractId a.operator final
   value.proposal.result === Winner 2

@@ -24,6 +24,7 @@ import Splice.Api.Token.TransferInstructionV2 qualified as T
 import Outcomia.Assets (holdingTotal)
 import Outcomia.Binary (EligibilityProof(..))
 import Outcomia.Custody
+import Outcomia.DisputeSettings
 import Outcomia.Holdings (HoldingView(..), MarketHolding)
 import Outcomia.ProtocolRoles qualified as Roles
 import Outcomia.Resolution (ResolutionEvidence, evidenceErrors)
@@ -176,16 +177,20 @@ template MultiMarket
 
     -- | A current factory admin proposes a winner or invalid once the earliest
     -- resolution time has passed. Consumes the market, so one proposal exists
-    -- per market and split stops.
+    -- per market and split stops. The proposal gets the factory dispute
+    -- window from the live dispute settings.
     choice Multi_Propose : ContractId MultiProposal
       with
         actor : Party
         roles : ContractId Roles.ProtocolRoles
+        disputes : ContractId DisputeSettings
         result : MultiResult
         evidence : ResolutionEvidence
       controller actor
       do
         Roles.checkAdmin roles key.operator key.protocolName key.scope actor
+        settings <- fetchSettings disputes key.operator key.protocolName
+        let window = windowFor settings True None
         now <- getTime
         assertMsg "Resolution is not open yet" (now >= earliest terms)
         assertMsg "Winner must be one of the market's outcomes" (validResult (length terms.outcomes) result)
@@ -196,6 +201,8 @@ template MultiMarket
           proposedBy = actor; result; winnerIndex = winnerOf result; evidence; proposedAt = now
           finalizableAt = addRelTime now (seconds terms.resolutionDelaySeconds)
           revision = 0
+          disputeWindowSeconds = window
+          disputeEndsAt = addRelTime now (seconds window)
 
 template MultiProposal
   with
@@ -213,13 +220,17 @@ template MultiProposal
     proposedAt : Time
     finalizableAt : Time
     revision : Int
+    -- | Fixed when the result is proposed; a correction restarts it.
+    disputeWindowSeconds : Int
+    -- | Holders can dispute until this time; finalization waits for it.
+    disputeEndsAt : Time
   where
     signatory key.operator, creator
     observer proposedBy
     ensure validMultiProposal this
 
     -- | A current factory admin replaces the result or evidence before the
-    -- review delay ends; the full delay restarts.
+    -- review delay ends; the full delay and the dispute window restart.
     choice MultiProposal_Correct : ContractId MultiProposal
       with
         resolver : Party
@@ -241,13 +252,16 @@ template MultiProposal
           proposedAt = now
           finalizableAt = addRelTime now (seconds terms.resolutionDelaySeconds)
           revision = revision + 1
+          disputeEndsAt = addRelTime now (seconds disputeWindowSeconds)
 
-    -- | The operator records exactly the proposed result after the delay.
+    -- | The operator records exactly the proposed result after the delay and
+    -- the dispute window. A disputed proposal is consumed, so it cannot finalize.
     choice MultiProposal_Finalize : ContractId MultiFinal
       controller key.operator
       do
         now <- getTime
         assertMsg "Resolution review delay has not elapsed" (now >= finalizableAt)
+        assertMsg "The dispute window is still open" (now >= disputeEndsAt)
         create MultiFinal with proposal = this; finalizedAt = now
 
 -- | The final, unchangeable result.
@@ -258,7 +272,8 @@ template MultiFinal
   where
     signatory proposal.key.operator, proposal.creator
     observer proposal.proposedBy
-    ensure validMultiProposal proposal && finalizedAt >= proposal.finalizableAt
+    ensure validMultiProposal proposal && finalizedAt >= proposal.finalizableAt &&
+      finalizedAt >= proposal.disputeEndsAt
 
 validMultiProposal : MultiProposal -> Bool
 validMultiProposal p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &&
@@ -267,7 +282,9 @@ validMultiProposal p = p.key.marketId > 0 && boundedText 64 p.key.protocolName &
   earliest p.terms <= p.proposedAt &&
   validResult (length p.terms.outcomes) p.result && p.winnerIndex == winnerOf p.result &&
   null (evidenceErrors p.evidence) && p.revision >= 0 &&
-  p.finalizableAt == addRelTime p.proposedAt (seconds p.terms.resolutionDelaySeconds)
+  p.finalizableAt == addRelTime p.proposedAt (seconds p.terms.resolutionDelaySeconds) &&
+  minDisputeWindowSeconds <= p.disputeWindowSeconds && p.disputeWindowSeconds <= maxDisputeSeconds &&
+  p.disputeEndsAt == addRelTime p.proposedAt (seconds p.disputeWindowSeconds)
 
 -- | A holder's contracts in one market: one count per outcome.
 template MultiLot
