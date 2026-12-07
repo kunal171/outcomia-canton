@@ -201,7 +201,7 @@ template ClubRegistry
           owned = Map.insert owner (ownedBy owned owner + 1) owned
         factory <- create OutcomiaMarketFactory with
           operator; vault; protocolName; ref = factoryRef; admins = [owner]
-          policy = MF.ByPolicy clubRef; assets; nextNumber = 1; nextPolicyNumber = 1
+          policy = MF.ByPolicy clubRef; assets; nextNumber = 1; nextPolicyNumber = 1; live = []
         club <- create Club with
           operator; owner; name; admins = [owner]; members = [owner]; invitations = []
           pendingOwner = None; marketPolicy = AdminsOnly; ref = clubRef; factoryRef

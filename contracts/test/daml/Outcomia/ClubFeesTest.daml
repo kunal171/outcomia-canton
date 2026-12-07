@@ -137,10 +137,16 @@ test_only_the_operator_sets_a_bounded_share_on_club_books = script do
       replacementRules = defaultClubRules with clubShareBps = 1000
   pure ()
 
--- | The same split in a members-only 4-outcome club market: the owner
--- withdraws the club's part of a multi-outcome book's fees through the club.
-test_the_club_owner_withdraws_multi_outcome_fees : Script ()
-test_the_club_owner_withdraws_multi_outcome_fees = script do
+data MultiTraded = MultiTraded with
+    f : CT.Fixture
+    club : ContractId Club
+    book : ContractId MultiBook
+  deriving (Eq, Show)
+
+-- | Members Alice and Bob trade 3 of outcome 1 at 0.40 in a members-only
+-- 4-outcome club market with a 25 bps taker fee and a 20% club share.
+tradeInClubMultiMarket : Script MultiTraded
+tradeInClubMultiMarket = script do
   f <- CT.setup
   let a = f.custody.asset
       c = f.custody
@@ -188,15 +194,26 @@ test_the_club_owner_withdraws_multi_outcome_fees = script do
     exerciseCmd bid.book MultiBook_MatchBest with
       market; outcome = 1; buyerBalance; sellerBalance = split.balance
       extraArgs = C.registryContext; buyerEligibility = proof; sellerEligibility = proof
-  Some traded <- queryContractId c.vault settled.book
+  pure MultiTraded with f; club; book = settled.book
+
+-- | The same split in a members-only 4-outcome club market: the owner
+-- withdraws the club's part of a multi-outcome book's fees through the club.
+test_the_club_owner_withdraws_multi_outcome_fees : Script ()
+test_the_club_owner_withdraws_multi_outcome_fees = script do
+  t <- tradeInClubMultiMarket
+  let f = t.f
+      a = f.custody.asset
+      c = f.custody
+      club = t.club
+  Some traded <- queryContractId c.vault t.book
   (traded.fees.amount, traded.clubFees) === (0.003, 0.0006)
   -- A member who is not the owner cannot withdraw, nor can the owner take more than is owed.
   CT.failsAs f a.alice do
-    exerciseCmd club Club_WithdrawMultiFees with book = settled.book; amount = 0.0006; extraArgs = C.registryContext
+    exerciseCmd club Club_WithdrawMultiFees with book = t.book; amount = 0.0006; extraArgs = C.registryContext
   CT.failsAs f f.owner do
-    exerciseCmd club Club_WithdrawMultiFees with book = settled.book; amount = 0.0007; extraArgs = C.registryContext
+    exerciseCmd club Club_WithdrawMultiFees with book = t.book; amount = 0.0007; extraArgs = C.registryContext
   paid <- CT.as f f.owner do
-    exerciseCmd club Club_WithdrawMultiFees with book = settled.book; amount = 0.0006; extraArgs = C.registryContext
+    exerciseCmd club Club_WithdrawMultiFees with book = t.book; amount = 0.0006; extraArgs = C.registryContext
   Some final <- queryContractId c.vault paid.book
   (final.fees.amount, final.clubFees) === (0.0024, 0.0)
   length paid.walletHoldings === 1
