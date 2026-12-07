@@ -1,0 +1,450 @@
+-- | Club security deposits (Solana's club deposits, milestone 2a): the
+-- market gate, top-ups, the public minimum, withdrawals above the minimum,
+-- the refund on closing, the fixed deposit token, opening a deposit for an
+-- older club, and who may move an escrow. Balances are checked against the
+-- real registry holdings.
+module Outcomia.ClubDepositsTest where
+
+import Canton.MarketFactory qualified as MF
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import Daml.Script
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.TransferInstructionV2 qualified as T
+import Outcomia.Binary
+import Outcomia.ClubDeposits
+import Outcomia.ClubLifecycleTest qualified as L
+import Outcomia.Clubs
+import Outcomia.ClubsTest qualified as CT
+import Outcomia.Custody
+import Outcomia.CustodyTest qualified as C
+import Outcomia.Factory
+import Outcomia.Positions
+import Outcomia.TokenHarness
+import Outcomia.Types (CollateralInstrument(..))
+
+data Deposits = Deposits with
+    f : CT.Fixture
+    rule : ClubDepositRule
+    -- | The current registry, with the deposit rule set.
+    registry : ContractId ClubRegistry
+    -- | A private club created under the rule, factory "club-2".
+    created : ClubCreated
+    -- | The owner's account, holding 500.
+    account : ContractId AssetBalance
+  deriving (Eq, Show)
+
+withRule : ClubDepositRule -> ClubRules
+withRule rule = defaultClubRules with deposit = Some rule
+
+-- | The setup club ("club-1") predates the rule; "club-2" is created under
+-- it with a private minimum of 100 and a public one of 200.
+setup : Script Deposits
+setup = script do
+  f <- CT.setup
+  let rule = ClubDepositRule with
+        instrument = f.custody.asset.instrument; privateMinimum = 100.0; publicMinimum = 200.0
+  registry <- CT.as f (CT.operatorOf f) do
+    exerciseCmd f.created.registry ClubRegistry_SetRules with replacementRules = withRule rule
+  created <- CT.as f f.owner do
+    exerciseCmd registry ClubRegistry_CreateClub with owner = f.owner; name = "Deposit club"; kind = PrivateClub
+  account <- fundedAccount f f.owner 500.0
+  pure Deposits with f; rule; registry = created.registry; created; account
+
+-- | Opens and funds a wallet's account in the deposit token.
+fundedAccount : CT.Fixture -> Party -> Decimal -> Script (ContractId AssetBalance)
+fundedAccount f wallet amount = do
+  let a = f.custody.asset
+  [(authority, _)] <- query @VaultAuthority f.custody.vault
+  (_, opened) <- submit (actAs wallet <> readAs a.operator) do
+    exerciseCmd authority VaultAuthority_OpenBalance with owner = wallet; admission = a.admission
+  input <- submit a.issuer do
+    createCmd TestHolding with
+      issuer = a.issuer; account = H.Account (Some wallet) None ""
+      instrument = H.InstrumentId a.issuer "test-USD"; amount; locked = None
+  moved <- submit (actAs wallet <> readAs [a.operator, a.issuer]) do
+    exerciseCmd opened AssetBalance_Deposit with
+      admission = a.admission; inputs = [toInterfaceContractId @H.Holding input]; amount
+      extraArgs = C.registryContext
+  pure moved.balance
+
+-- | An account the vault and a wallet sign directly, backed by a real vault
+-- holding of 150, with one field changed from a genuine account.
+forgedAccount : Deposits -> (AssetBalance -> AssetBalance) -> Script (ContractId AssetBalance)
+forgedAccount d change = do
+  let a = d.f.custody.asset
+      vault = d.f.custody.vault
+      account = change AssetBalance with
+        operator = a.operator; vault; protocolName = "outcomia"; owner = d.f.owner
+        instrument = a.instrument; factory = toInterfaceContractId @T.TransferFactory a.registry
+        available = 150.0; cash = None
+  cash <- submit a.issuer do
+    createCmd TestHolding with
+      issuer = a.issuer; account = H.Account (Some vault) None ""
+      instrument = H.InstrumentId account.instrument.admin account.instrument.id
+      amount = 150.0; locked = None
+  submit [vault, d.f.owner] do createCmd account with cash = Some (toInterfaceContractId cash)
+
+topUpCmd : ContractId Club -> ContractId AssetBalance -> Decimal -> Commands (ContractId Club, ContractId AssetBalance)
+topUpCmd club account amount =
+  exerciseCmd club Club_TopUpDeposit with balance = account; amount; extraArgs = C.registryContext
+
+topUp : Deposits -> ContractId Club -> ContractId AssetBalance -> Decimal -> Script (ContractId Club, ContractId AssetBalance)
+topUp d club account amount = CT.as d.f d.f.owner (topUpCmd club account amount)
+
+withdrawCmd : ContractId Club -> ContractId OutcomiaMarketFactory -> Decimal -> Commands (ContractId Club, [ContractId H.Holding])
+withdrawCmd club factory amount =
+  exerciseCmd club Club_WithdrawDeposit with factory; amount; extraArgs = C.registryContext
+
+-- | The club's current factory, for "club-2" unless named.
+clubFactory : Deposits -> Script (ContractId OutcomiaMarketFactory)
+clubFactory d = fst <$> L.factoryNamed d.f "club-2"
+
+createMarketCmd : Deposits -> ContractId OutcomiaMarketFactory -> ContractId Club -> MF.Access -> Commands MF.MarketCreated
+createMarketCmd d factory club access = CT.createMarket d.f factory d.f.owner club access
+
+createIn : Deposits -> ContractId Club -> Script MF.MarketCreated
+createIn d club = do
+  factory <- clubFactory d
+  CT.as d.f d.f.owner (createMarketCmd d factory club MF.Public)
+
+cannotCreateIn : Deposits -> ContractId Club -> Script ()
+cannotCreateIn d club = do
+  factory <- clubFactory d
+  CT.failsAs d.f d.f.owner (createMarketCmd d factory club MF.Public)
+
+depositOf : Deposits -> ContractId Club -> Script (ClubDepositState, ClubDeposit)
+depositOf d club = do
+  value <- CT.clubValue d.f club
+  Some state <- pure value.deposit
+  Some escrow <- queryContractId (CT.operatorOf d.f) state.escrow
+  pure (state, escrow)
+
+-- | The club's record, the escrow and its real vault holding all equal `expected`.
+assertDeposit : Deposits -> ContractId Club -> Decimal -> Script ()
+assertDeposit d club expected = do
+  (state, escrow) <- depositOf d club
+  (state.amount, escrow.amount) === (expected, expected)
+  backing <- case escrow.cash of
+    None -> pure 0.0
+    Some cid -> do
+      Some holding <- queryContractId d.f.custody.asset.issuer (fromInterfaceContractId @TestHolding cid)
+      holding.account.owner === Some d.f.custody.vault
+      pure holding.amount
+  backing === expected
+
+-- | Real deposit-token holdings a party owns.
+holdingsOf : Deposits -> Party -> Script Decimal
+holdingsOf d party = do
+  holdings <- query @TestHolding d.f.custody.asset.issuer
+  pure (sum [h.amount | (_, h) <- holdings, h.account.owner == Some party, h.instrument.id == "test-USD"])
+
+availableIn : Deposits -> ContractId AssetBalance -> Script Decimal
+availableIn d account = do
+  Some value <- queryContractId d.f.custody.vault account
+  pure value.available
+
+test_club_markets_need_the_deposit_minimum : Script ()
+test_club_markets_need_the_deposit_minimum = script do
+  d <- setup
+  let f = d.f
+      a = f.custody.asset
+      op = CT.operatorOf f
+  value <- CT.clubValue f d.created.club
+  value.depositRule === Some d.rule
+  assertDeposit d d.created.club 0.0
+  (_, escrow) <- depositOf d d.created.club
+  escrow.factory === None
+  club <- CT.admitWallet f d.created.club a.alice
+  cannotCreateIn d club
+  -- A top-up must reach the minimum; exactly the minimum unlocks markets.
+  CT.failsAs f f.owner (topUpCmd club d.account 99.0)
+  (club, account) <- topUp d club d.account 100.0
+  assertDeposit d club 100.0
+  available <- availableIn d account
+  available === 400.0
+  members <- CT.clubValue f club
+  factory <- clubFactory d
+  created <- CT.as f f.owner (createMarketCmd d factory club (MF.Restricted members.ref))
+  -- A higher minimum stops new markets only.
+  let raised = withRule (d.rule with privateMinimum = 150.0)
+  _ <- CT.as f op do exerciseCmd d.registry ClubRegistry_SetRules with replacementRules = raised
+  applied <- CT.as f op do exerciseCmd club Club_ApplyRules with rules = raised
+  cannotCreateIn d applied
+  -- Members keep trading the existing members-only market.
+  funded <- C.deposit f.custody f.custody.balance 5.0 [toInterfaceContractId @H.Holding a.input]
+  [(reserve, _)] <- query @MarketReserve f.custody.vault
+  _ <- CT.as f a.alice do
+    exerciseCmd reserve MarketReserve_Split with
+      owner = a.alice; market = fromInterfaceContractId @BinaryMarket created.market
+      balance = funded.balance; quantity = 1; extraArgs = C.registryContext
+      eligibility = Some EligibilityProof with policy = toInterfaceContractId applied; evidence = []
+  -- Topping up to the new minimum unlocks creation again.
+  (topped, _) <- topUp d applied account 50.0
+  _ <- createIn d topped
+  pure ()
+
+test_top_ups_need_the_owner_and_their_account_in_the_deposit_token : Script ()
+test_top_ups_need_the_owner_and_their_account_in_the_deposit_token = script do
+  d <- setup
+  let f = d.f
+      a = f.custody.asset
+      club = d.created.club
+  -- Members who are not the owner, and the operator, can't top up.
+  member <- CT.admitWallet f club f.bob
+  bobAccount <- fundedAccount f f.bob 200.0
+  CT.failsAs f f.bob (topUpCmd member bobAccount 120.0)
+  CT.failsAs f a.operator (topUpCmd member d.account 120.0)
+  -- Another wallet's account, even one the owner can read.
+  CT.failsAs f f.owner (topUpCmd member bobAccount 120.0)
+  -- Accounts of another deployment, operator or token, even fully backed.
+  forA_
+    [ \acc -> acc with protocolName = "elsewhere"
+    , \acc -> acc with operator = a.bob
+    , \acc -> acc with instrument = CollateralInstrument a.issuer "other" ]
+    (\change -> do
+      foreign <- forgedAccount d change
+      CT.failsAs f f.owner (topUpCmd member foreign 120.0))
+  -- Nonpositive or uncovered amounts.
+  forA_ [0.0, -1.0, 500.0000000001] (\amount -> CT.failsAs f f.owner (topUpCmd member d.account amount))
+  (funded, account) <- topUp d member d.account 150.0
+  -- A negative top-up never moves deposit back, even above the minimum.
+  CT.failsAs f f.owner (topUpCmd funded account (-20.0))
+  -- Once paid in, the deposit stays with its registry factory.
+  otherRegistry <- submit a.issuer do createCmd TestRegistry with issuer = a.issuer; mode = Good
+  elsewhere <- forgedAccount d (\acc -> acc with factory = toInterfaceContractId @T.TransferFactory otherRegistry)
+  CT.failsAs f f.owner (topUpCmd funded elsewhere 20.0)
+  (more, account) <- topUp d funded account 20.0
+  assertDeposit d more 170.0
+  available <- availableIn d account
+  available === 330.0
+  -- The owner's tokens moved only between the account and the escrow.
+  owned <- holdingsOf d f.owner
+  owned === 0.0
+
+test_switching_to_public_needs_the_public_minimum : Script ()
+test_switching_to_public_needs_the_public_minimum = script do
+  d <- setup
+  let f = d.f
+      op = CT.operatorOf f
+      switch club kind = exerciseCmd club Club_SetKind with registry = d.registry; replacementKind = kind
+  (club, account) <- topUp d d.created.club d.account 100.0
+  CT.failsAs f f.owner (switch club PublicClub)
+  (club, account) <- topUp d club account 99.0
+  CT.failsAs f f.owner (switch club PublicClub)
+  (club, account) <- topUp d club account 1.0
+  public <- CT.as f f.owner (switch club PublicClub)
+  -- Becoming private refunds nothing.
+  private <- CT.as f f.owner (switch public PrivateClub)
+  assertDeposit d private 200.0
+  available <- availableIn d account
+  available === 300.0
+  -- A public club is held to the public minimum, not the private one.
+  public <- CT.as f f.owner (switch private PublicClub)
+  let raised = withRule (d.rule with publicMinimum = 250.0)
+  _ <- CT.as f op do exerciseCmd d.registry ClubRegistry_SetRules with replacementRules = raised
+  applied <- CT.as f op do exerciseCmd public Club_ApplyRules with rules = raised
+  cannotCreateIn d applied
+  (topped, _) <- topUp d applied account 50.0
+  _ <- createIn d topped
+  pure ()
+
+test_withdrawals_leave_the_minimum_and_wait_for_live_markets : Script ()
+test_withdrawals_leave_the_minimum_and_wait_for_live_markets = script do
+  d <- setup
+  let f = d.f
+      op = CT.operatorOf f
+  (club, account) <- topUp d d.created.club d.account 250.0
+  factory <- clubFactory d
+  -- Only the owner, with this club's own factory.
+  member <- CT.admitWallet f club f.bob
+  CT.failsAs f f.bob (withdrawCmd member factory 10.0)
+  CT.failsAs f op (withdrawCmd member factory 10.0)
+  CT.failsAs f f.owner (withdrawCmd member f.created.factory 10.0)
+  -- Positive and above the private minimum.
+  forA_ [0.0, -1.0, 150.0000000001] (\amount -> CT.failsAs f f.owner (withdrawCmd member factory amount))
+  (club, paid) <- CT.as f f.owner (withdrawCmd member factory 150.0)
+  assertDeposit d club 100.0
+  length paid === 1
+  owned <- holdingsOf d f.owner
+  owned === 150.0
+  CT.failsAs f f.owner (withdrawCmd club factory 0.0000000001)
+  -- A public club keeps the public minimum.
+  (club, account) <- topUp d club account 150.0
+  public <- CT.as f f.owner do
+    exerciseCmd club Club_SetKind with registry = d.registry; replacementKind = PublicClub
+  CT.failsAs f f.owner (withdrawCmd public factory 50.0000000001)
+  (club, _) <- CT.as f f.owner (withdrawCmd public factory 50.0)
+  assertDeposit d club 200.0
+  -- No withdrawal while a club market is live.
+  (club, _) <- topUp d club account 20.0
+  _ <- createIn d club
+  live <- clubFactory d
+  CT.failsAs f f.owner (withdrawCmd club live 10.0)
+  assertDeposit d club 220.0
+
+test_closing_refunds_the_whole_deposit_to_the_current_owner : Script ()
+test_closing_refunds_the_whole_deposit_to_the_current_owner = script do
+  d <- setup
+  let f = d.f
+      op = CT.operatorOf f
+      vault = f.custody.vault
+  (club, account) <- topUp d d.created.club d.account 150.0
+  (state, _) <- depositOf d club
+  -- Ownership moves with the deposit; refunds follow the current owner.
+  member <- CT.admitWallet f club f.bob
+  nominated <- CT.as f f.owner do exerciseCmd member Club_Nominate with nominee = Some f.bob
+  factory <- clubFactory d
+  (registry, moved) <- CT.as f f.bob do
+    exerciseCmd d.registry ClubRegistry_AcceptOwnership with nominee = f.bob; club = nominated; factory
+  assertDeposit d moved.club 150.0
+  CT.failsAs f f.owner (withdrawCmd moved.club moved.factory 10.0)
+  CT.failsAs f f.owner (topUpCmd moved.club account 10.0)
+  CT.failsAs f f.owner do
+    exerciseCmd registry ClubRegistry_CloseClub with
+      owner = f.owner; club = moved.club; factory = moved.factory; extraArgs = C.registryContext
+  closed <- CT.as f f.bob do
+    exerciseCmd registry ClubRegistry_CloseClub with
+      owner = f.bob; club = moved.club; factory = moved.factory; extraArgs = C.registryContext
+  None <- queryContractId op state.escrow
+  bobs <- holdingsOf d f.bob
+  bobs === 150.0
+  -- The vault keeps only the owner's account.
+  held <- holdingsOf d vault
+  held === 350.0
+  -- A zero deposit is simply archived.
+  fresh <- CT.as f f.owner do
+    exerciseCmd closed ClubRegistry_CreateClub with owner = f.owner; name = "Fresh"; kind = PrivateClub
+  (empty, _) <- depositOf d fresh.club
+  _ <- CT.as f f.owner do
+    exerciseCmd fresh.registry ClubRegistry_CloseClub with
+      owner = f.owner; club = fresh.club; factory = fresh.factory; extraArgs = C.registryContext
+  None <- queryContractId op empty.escrow
+  owned <- holdingsOf d f.owner
+  owned === 0.0
+
+test_the_deposit_token_is_fixed_once_set : Script ()
+test_the_deposit_token_is_fixed_once_set = script do
+  d <- setup
+  let f = d.f
+      op = CT.operatorOf f
+      other = d.rule with instrument = CollateralInstrument f.custody.asset.issuer "other"
+      setRules rules = exerciseCmd d.registry ClubRegistry_SetRules with replacementRules = rules
+  -- The token can't change and the rule can't be removed.
+  CT.failsAs f op (setRules defaultClubRules)
+  CT.failsAs f op (setRules (withRule other))
+  -- Minimums are positive and the public one is at least the private one.
+  CT.failsAs f op (setRules (withRule (d.rule with privateMinimum = 0.0)))
+  CT.failsAs f op (setRules (withRule (d.rule with privateMinimum = 200.0000000001)))
+  -- Only the operator, and the amounts can change.
+  CT.failsAs f f.owner (setRules (withRule (d.rule with privateMinimum = 50.0)))
+  even <- CT.as f op (setRules (withRule (d.rule with privateMinimum = 200.0)))
+  Some registry <- queryContractId op even
+  registry.rules.deposit === Some (d.rule with privateMinimum = 200.0)
+  -- Clubs are held to the same lock.
+  let club = d.created.club
+  CT.failsAs f op do exerciseCmd club Club_ApplyRules with rules = defaultClubRules
+  CT.failsAs f op do exerciseCmd club Club_ApplyRules with rules = withRule other
+  lowered <- CT.as f op do
+    exerciseCmd club Club_ApplyRules with rules = withRule (d.rule with privateMinimum = 50.0)
+  value <- CT.clubValue f lowered
+  value.depositRule === Some (d.rule with privateMinimum = 50.0)
+  -- A registry without a rule may set one in any valid token.
+  fresh <- submit [op, f.custody.vault] do
+    createCmd ClubRegistry with
+      operator = op; vault = f.custody.vault; protocolName = "outcomia"
+      assets = []; nextClub = 1; rules = defaultClubRules; owned = mempty; creators = mempty
+  CT.failsAs f op do
+    exerciseCmd fresh ClubRegistry_SetRules with
+      replacementRules = withRule (other with instrument = CollateralInstrument op "")
+  _ <- CT.as f op do exerciseCmd fresh ClubRegistry_SetRules with replacementRules = withRule other
+  pure ()
+
+test_older_clubs_open_their_deposit_through_the_registry : Script ()
+test_older_clubs_open_their_deposit_through_the_registry = script do
+  d <- setup
+  let f = d.f
+      op = CT.operatorOf f
+      old = f.created.club
+  value <- CT.clubValue f old
+  (value.depositRule, value.deposit) === (None, None)
+  CT.failsAs f f.owner (topUpCmd old d.account 150.0)
+  member <- CT.admitWallet f old f.bob
+  -- Only the operator records an escrow, and only one for this club in the
+  -- rule's token.
+  (other, _) <- depositOf d d.created.club
+  CT.failsAs f op do exerciseCmd member Club_RecordDeposit with escrow = other.escrow; rule = d.rule
+  CT.failsAs f f.owner do exerciseCmd member Club_RecordDeposit with escrow = other.escrow; rule = d.rule
+  foreign <- submit [op, f.custody.vault] do
+    createCmd ClubDeposit with
+      operator = op; vault = f.custody.vault; protocolName = "outcomia"; club = value.ref
+      instrument = CollateralInstrument f.custody.asset.issuer "other"; factory = None
+      amount = 0.0; cash = None
+  CT.failsAs f op do exerciseCmd member Club_RecordDeposit with escrow = foreign; rule = d.rule
+  -- Only its owner, through this deployment's registry once it has a rule.
+  let openMember registry wallet = exerciseCmd registry ClubRegistry_OpenDeposit with owner = wallet; club = member
+  CT.failsAs f f.bob (openMember d.registry f.bob)
+  CT.failsAs f f.bob (openMember d.registry f.owner)
+  plain <- submit [op, f.custody.vault] do
+    createCmd ClubRegistry with
+      operator = op; vault = f.custody.vault; protocolName = "outcomia"
+      assets = []; nextClub = 1; rules = defaultClubRules; owned = mempty; creators = mempty
+  CT.failsAs f f.owner (openMember plain f.owner)
+  elsewhere <- submit [op, f.custody.vault] do
+    createCmd ClubRegistry with
+      operator = op; vault = f.custody.vault; protocolName = "elsewhere"
+      assets = []; nextClub = 1; rules = withRule d.rule; owned = mempty; creators = mempty
+  CT.failsAs f f.owner (openMember elsewhere f.owner)
+  opened <- CT.as f f.owner (openMember d.registry f.owner)
+  value <- CT.clubValue f opened
+  value.depositRule === Some d.rule
+  assertDeposit d opened 0.0
+  CT.failsAs f f.owner (openMember d.registry f.owner)
+  -- The gate now applies: the setup club is public, so it needs 200.
+  (factory, _) <- L.factoryNamed f "club-1"
+  CT.failsAs f f.owner (createMarketCmd d factory opened MF.Public)
+  CT.failsAs f f.owner (topUpCmd opened d.account 150.0)
+  (funded, _) <- topUp d opened d.account 200.0
+  _ <- CT.as f f.owner (createMarketCmd d factory funded MF.Public)
+  -- An escrow is recorded once.
+  (state, _) <- depositOf d funded
+  CT.failsAs f op do exerciseCmd funded Club_RecordDeposit with escrow = state.escrow; rule = d.rule
+
+test_escrows_move_only_with_the_operator_and_the_recipient : Script ()
+test_escrows_move_only_with_the_operator_and_the_recipient = script do
+  d <- setup
+  let f = d.f
+      op = CT.operatorOf f
+      vault = f.custody.vault
+      reads = CT.readers f
+  (club, account) <- topUp d d.created.club d.account 150.0
+  (state, _) <- depositOf d club
+  let add = exerciseCmd state.escrow ClubDeposit_Add with
+        payer = f.owner; balance = account; added = 10.0; extraArgs = C.registryContext
+      release recipient released = exerciseCmd state.escrow ClubDeposit_Release with
+        recipient; released; extraArgs = C.registryContext
+      refund recipient = exerciseCmd state.escrow ClubDeposit_Refund with
+        recipient; extraArgs = C.registryContext
+  -- The owner alone, or the operator alone, never moves it.
+  submitMustFail (actAs f.owner <> readAs reads) add
+  submitMustFail (actAs f.owner <> readAs reads) (release f.owner 10.0)
+  submitMustFail (actAs f.owner <> readAs reads) (refund f.owner)
+  submitMustFail (actAs op <> readAs reads) (release f.owner 10.0)
+  submitMustFail (actAs op <> readAs reads) (refund f.owner)
+  -- Never to the vault, and never more than it holds.
+  submitMustFail (actAs [op, vault] <> readAs reads) (release vault 10.0)
+  submitMustFail (actAs [op, vault] <> readAs reads) (refund vault)
+  submitMustFail (actAs [op, f.owner] <> readAs reads) (release f.owner 150.0000000001)
+  submitMustFail (actAs [op, f.owner] <> readAs reads) (release f.owner 0.0)
+  -- Releasing everything leaves an empty escrow on the same factory.
+  (empty, paid) <- submit (actAs [op, f.owner] <> readAs reads) (release f.owner 150.0)
+  Some value <- queryContractId op empty
+  (value.amount, value.cash, value.factory /= None) === (0.0, None, True)
+  length paid === 1
+  owned <- holdingsOf d f.owner
+  owned === 150.0
+  -- A club can't record a negative deposit, and an escrow can't hold
+  -- other than its amount.
+  record <- CT.clubValue f club
+  submitMustFail [op, f.owner] do createCmd record with deposit = Some (state with amount = -1.0)
+  submitMustFail [op, vault] do createCmd value with amount = 1.0
