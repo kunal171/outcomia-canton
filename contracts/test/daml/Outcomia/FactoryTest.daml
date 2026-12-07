@@ -12,7 +12,7 @@ import Outcomia.AssetTransferTest qualified as A
 import Outcomia.Binary
 import Outcomia.CustodyTest qualified as C
 import Outcomia.Factory
-import Outcomia.Fixtures (termsFor)
+import Outcomia.Fixtures (disputeSettings, termsFor)
 import Outcomia.Orders
 import Outcomia.Fees qualified as Fees
 import Outcomia.Positions
@@ -225,11 +225,12 @@ test_factory_resolution_by_current_admins = script do
       evidence = ResolutionEvidence with
         summary = "Launch logs"; documentUri = "ar://evidence"
         documentSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  disputes <- disputeSettings a.operator f.custody.vault a.issuer []
   submitMustFail (actAs f.secondAdmin <> readAs a.operator) do
-    exerciseCmd market Binary_FactoryPropose with actor = f.secondAdmin; roles = factoryRoles current; outcome = YesWins; evidence
+    exerciseCmd market Binary_FactoryPropose with actor = f.secondAdmin; roles = factoryRoles current; disputes; outcome = YesWins; evidence
   setTime (addRelTime a.now (hours 49))
   proposal <- submit (actAs f.secondAdmin <> readAs a.operator) do
-    exerciseCmd market Binary_FactoryPropose with actor = f.secondAdmin; roles = factoryRoles current; outcome = YesWins; evidence
+    exerciseCmd market Binary_FactoryPropose with actor = f.secondAdmin; roles = factoryRoles current; disputes; outcome = YesWins; evidence
   reduced <- submit a.operator do
     exerciseCmd current OutcomiaFactory_SetAdmins with replacementAdmins = [f.admin]
   submitMustFail (actAs f.secondAdmin <> readAs [a.operator, f.admin]) do

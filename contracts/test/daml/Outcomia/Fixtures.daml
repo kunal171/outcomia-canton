@@ -1,7 +1,9 @@
 -- | Test-only market terms. These are not deployed markets or real instruments.
 module Outcomia.Fixtures where
 
+import Daml.Script
 import DA.Time (addRelTime, hours)
+import Outcomia.DisputeSettings
 import Outcomia.Types
 
 termsFor : Party -> Time -> BinaryTerms
@@ -21,3 +23,12 @@ termsFor issuer now = BinaryTerms with
   resolutionDelaySeconds = 3600
   priceTick = 0.01
   quantityLot = 1
+
+-- | Test dispute settings: 15-minute windows, shorter than the fixtures'
+-- one-hour review delay, a one-unit bond and 7-day ruling periods.
+disputeSettings : Party -> Party -> Party -> [Party] -> Script (ContractId DisputeSettings)
+disputeSettings operator vault treasury readers = submit operator do
+  createCmd DisputeSettings with
+    operator; protocolName = "outcomia"; vault
+    publicWindowSeconds = 900; factoryWindowSeconds = 900; bondUnits = 1
+    rulingSeconds = 604800; extensionSeconds = 604800; treasury; readers

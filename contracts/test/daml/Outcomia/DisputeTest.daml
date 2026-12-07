@@ -1,0 +1,403 @@
+-- | Disputes on binary results: windows, holder-only disputes with a bond,
+-- admin rulings, expiry and the payout that follows. Mirrors Solana's M3
+-- disputes (outcomia `docs/clubs.md`, Disputes).
+module Outcomia.DisputeTest where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Time (addRelTime, hours, seconds)
+import Outcomia.Binary
+import Outcomia.Custody
+import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeSettings
+import Outcomia.Factory
+import Outcomia.FactoryTest qualified as FT
+import Outcomia.FeeCollectionTest qualified as Fee
+import Outcomia.Holdings (MarketHolding)
+import Outcomia.LifecycleTest qualified as L
+import Outcomia.OrdersTest qualified as O
+import Outcomia.Positions
+import Outcomia.ProtocolRoles qualified as Roles
+import Outcomia.Resolution
+import Outcomia.ResolutionTest qualified as R
+import Outcomia.SettlementTest qualified as S
+import Outcomia.TokenHarness
+import Outcomia.Types
+import Splice.Api.Token.HoldingV2 qualified as H
+
+data Fixture = Fixture with
+    fees : Fee.Config
+    protocol : ContractId Protocol
+    settings : ContractId DisputeSettings
+    ruler : Party
+    treasury : Party
+    aliceBalance : ContractId AssetBalance
+    bobBalance : ContractId AssetBalance
+    alicePosition : ContractId PositionLot
+    bobPosition : ContractId PositionLot
+    proposal : ContractId ResolutionProposal
+  deriving (Eq, Show)
+
+custody : Fixture -> C.Fixture
+custody f = f.fees.ledger.orders.positions.custody
+
+-- | A funded market (3 YES for Alice, 3 NO for Bob), a YES proposal by the
+-- creator, a ruling admin and a treasury. The 2-hour window outlasts the
+-- 1-hour review delay; rulings have one day plus a one-day extension.
+setup : Script Fixture
+setup = script do
+  fees <- Fee.setup Good 0.01
+  placed <- Fee.cross fees True 0.6 5 0.4 3
+  matched <- S.match fees.ledger placed Yes
+  (buyRef, _) <- Fee.findOrder fees matched.book Buy
+  (alice, bobBalance) <- S.resultAccounts matched
+  cancelled <- O.cancel fees.ledger.orders matched.book buyRef.order (Some alice)
+  aliceBalance <- O.requireReleasedBalance cancelled
+  alicePosition <- O.requirePosition matched.position
+  let p = fees.ledger.orders.positions
+  let c = p.custody
+  lots <- query @PositionLot c.vault
+  bobPosition <- case [cid | (cid, lot) <- lots, lot.owner == c.asset.bob] of
+    [cid] -> pure cid
+    _ -> abort "Expected Bob's NO lot"
+  ruler <- allocatePartyByHint (PartyIdHint "Ruler")
+  treasury <- allocatePartyByHint (PartyIdHint "Treasury")
+  current <- queryContractId c.asset.operator fees.policy
+  admins <- case current of
+    Some value -> pure value.admins
+    None -> abort "Expected the protocol"
+  protocol <- submit c.asset.operator do
+    exerciseCmd fees.policy Protocol_SetAdmins with replacementAdmins = admins ++ [ruler]
+  settings <- submit c.asset.operator do
+    createCmd DisputeSettings with
+      operator = c.asset.operator; protocolName = "outcomia"; vault = c.vault
+      publicWindowSeconds = 7200; factoryWindowSeconds = 7200; bondUnits = 1
+      rulingSeconds = 86400; extensionSeconds = 86400; treasury
+      readers = [c.asset.alice, c.asset.bob, ruler, treasury]
+  market <- L.marketFor c.asset.operator p.market
+  setTime market.terms.closeAt
+  proposal <- submit c.asset.operator do
+    exerciseCmd p.market Binary_ProposeResolution with
+      disputes = settings; protocol; outcome = YesWins; evidence = R.validEvidence
+  pure Fixture with
+    fees; protocol; settings; ruler; treasury; aliceBalance; bobBalance
+    alicePosition; bobPosition; proposal
+
+openAs : Fixture -> Party -> ContractId AssetBalance -> ContractId PositionLot -> Commands DisputeOpened
+openAs f disputer balance lot = exerciseCmd f.proposal ResolutionProposal_Dispute with
+  disputer; settings = f.settings; holding = toInterfaceContractId @MarketHolding lot
+  balance; extraArgs = C.registryContext
+
+-- | Inputs: who disputes, with which balance and lot. Result: the dispute.
+openDispute : Fixture -> Party -> ContractId AssetBalance -> ContractId PositionLot -> Script DisputeOpened
+openDispute f disputer balance lot = do
+  let a = (custody f).asset
+  submit (actAs disputer <> readAs [a.operator, a.issuer]) do openAs f disputer balance lot
+
+ruleCmd : Fixture -> Party -> ContractId DisputedProposal -> DisputeRuling -> Commands (ContractId FinalResolution)
+ruleCmd f admin disputed ruling = exerciseCmd disputed DisputedProposal_Rule with
+  admin; roles = toInterfaceContractId @Roles.ProtocolRoles f.protocol; scopeRoles = None
+  ruling; extraArgs = C.registryContext
+
+observers : Fixture -> [Party]
+observers f = let c = custody f in [c.asset.operator, c.asset.issuer, c.vault]
+
+rule : Fixture -> Party -> ContractId DisputedProposal -> DisputeRuling -> Script (ContractId FinalResolution)
+rule f admin disputed ruling = submit (actAs admin <> readAs (observers f)) do ruleCmd f admin disputed ruling
+
+loadFinal : Fixture -> ContractId FinalResolution -> Script FinalResolution
+loadFinal f cid = do
+  found <- queryContractId (custody f).asset.operator cid
+  case found of Some value -> pure value; None -> abort "Expected the final resolution"
+
+walletOf : Fixture -> Party -> Script Decimal
+walletOf f party = do
+  holdings <- query @TestHolding (custody f).asset.issuer
+  pure (sum [h.amount | (_, h) <- holdings, h.account.owner == Some party])
+
+-- | Binds the final result and redeems one owner's lot. Result: the payout.
+redeem : Fixture -> ContractId FinalResolution -> Party -> ContractId AssetBalance -> ContractId PositionLot -> Script Decimal
+redeem f final owner balance lot = do
+  let c = custody f
+  reserve <- submit (actAs c.asset.operator <> readAs [c.vault, c.asset.issuer]) do
+    exerciseCmd f.fees.ledger.reserve MarketReserve_BindResolution with resolution = final
+  result <- submit (actAs owner <> readAs [c.asset.operator, c.asset.issuer]) do
+    exerciseCmd reserve SettledReserve_Redeem with
+      owner; balance; positions = [lot]; extraArgs = C.registryContext
+  pure result.paid
+
+test_finalization_waits_for_the_dispute_window : Script ()
+test_finalization_waits_for_the_dispute_window = script do
+  f <- setup
+  let operator = (custody f).asset.operator
+  value <- R.loadProposal operator f.proposal
+  value.disputeWindowSeconds === 7200
+  value.disputeEndsAt === addRelTime value.proposedAt (seconds 7200)
+  -- The review delay (1 h) has passed, the window (2 h) has not.
+  setTime value.finalizableAt
+  submitMustFail operator do exerciseCmd f.proposal ResolutionProposal_Finalize
+  setTime (addRelTime value.disputeEndsAt (seconds (-1)))
+  submitMustFail operator do exerciseCmd f.proposal ResolutionProposal_Finalize
+  setTime value.disputeEndsAt
+  final <- submit operator do exerciseCmd f.proposal ResolutionProposal_Finalize
+  result <- loadFinal f final
+  result.dispute === None
+  finalOutcome result === YesWins
+
+test_only_holders_dispute_inside_the_window : Script ()
+test_only_holders_dispute_inside_the_window = script do
+  f <- setup
+  let c = custody f
+  let a = c.asset
+  value <- R.loadProposal a.operator f.proposal
+  -- A party without the lot, another owner's lot, or another owner's balance.
+  submitMustFail (actAs f.ruler <> readAs (observers f ++ [a.alice])) do
+    openAs f f.ruler f.aliceBalance f.alicePosition
+  submitMustFail (actAs a.alice <> readAs (observers f ++ [a.bob])) do
+    openAs f a.alice f.aliceBalance f.bobPosition
+  submitMustFail (actAs a.alice <> readAs (observers f ++ [a.bob])) do
+    openAs f a.alice f.bobBalance f.alicePosition
+  -- Settings of another protocol are refused.
+  other <- submit a.operator do
+    createCmd DisputeSettings with
+      operator = a.operator; protocolName = "other"; vault = c.vault
+      publicWindowSeconds = 900; factoryWindowSeconds = 900; bondUnits = 1
+      rulingSeconds = 60; extensionSeconds = 0; treasury = f.treasury; readers = [a.alice]
+  submitMustFail (actAs a.alice <> readAs (observers f)) do
+    exerciseCmd f.proposal ResolutionProposal_Dispute with
+      disputer = a.alice; settings = other; holding = toInterfaceContractId @MarketHolding f.alicePosition
+      balance = f.aliceBalance; extraArgs = C.registryContext
+  -- Inside the window, the holder's bond moves to escrow.
+  setTime (addRelTime value.disputeEndsAt (seconds (-1)))
+  opened <- openDispute f a.alice f.aliceBalance f.alicePosition
+  account <- C.loadAccount c opened.balance
+  account.available === 2.797
+  escrows <- query @BondEscrow c.vault
+  case escrows of
+    [(_, escrow)] -> do
+      escrow.owner === a.alice
+      escrow.amount === 1.0
+      escrow.purpose === "dispute"
+    _ -> abort "Expected one bond escrow"
+  holdings <- query @TestHolding a.issuer
+  sum [h.amount | (_, h) <- holdings, h.account.owner == Some c.vault] === 2.797 + 3.0 + 1.0 + 0.003 + 3.2
+  -- The proposal is gone: no second dispute, correction or finalization.
+  submitMustFail (actAs a.bob <> readAs (observers f)) do openAs f a.bob f.bobBalance f.bobPosition
+  submitMustFail (actAs a.operator <> readAs (observers f)) do
+    exerciseCmd f.proposal ResolutionProposal_Correct with
+      resolver = a.operator; roles = toInterfaceContractId @Roles.ProtocolRoles f.protocol
+      replacementOutcome = NoWins; replacementEvidence = R.validEvidence with summary = "Changed"
+  setTime value.disputeEndsAt
+  submitMustFail a.operator do exerciseCmd f.proposal ResolutionProposal_Finalize
+
+test_the_window_closes_for_disputes : Script ()
+test_the_window_closes_for_disputes = script do
+  f <- setup
+  let a = (custody f).asset
+  value <- R.loadProposal a.operator f.proposal
+  setTime value.disputeEndsAt
+  submitMustFail (actAs a.alice <> readAs (observers f)) do openAs f a.alice f.aliceBalance f.alicePosition
+
+test_uphold_forfeits_the_bond_to_the_treasury : Script ()
+test_uphold_forfeits_the_bond_to_the_treasury = script do
+  f <- setup
+  let a = (custody f).asset
+  opened <- openDispute f a.alice f.aliceBalance f.alicePosition
+  -- The creator (also the resolver) and non-admins cannot rule.
+  submitMustFail (actAs a.operator <> readAs (observers f)) do ruleCmd f a.operator opened.dispute Uphold
+  submitMustFail (actAs a.bob <> readAs (observers f)) do ruleCmd f a.bob opened.dispute Uphold
+  -- Overturn must name another outcome that is not Invalid.
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do ruleCmd f f.ruler opened.dispute (Overturn YesWins)
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do ruleCmd f f.ruler opened.dispute (Overturn Invalid)
+  final <- rule f f.ruler opened.dispute Uphold
+  result <- loadFinal f final
+  finalOutcome result === YesWins
+  case result.dispute of
+    Some record -> do
+      record.disputer === a.alice
+      record.ruledBy === Some f.ruler
+      record.ruling === Some Uphold
+      record.bondRefunded === False
+      record.clubPenaltyDue === False
+    None -> abort "Expected a dispute record"
+  -- The treasury claims the forfeited bond into its wallet.
+  forfeits <- query @BondForfeit f.treasury
+  forfeit <- case forfeits of
+    [(cid, value)] -> do value.amount === 1.0; pure cid
+    _ -> abort "Expected one forfeited bond"
+  submitMustFail (actAs a.alice <> readAs (observers f ++ [f.treasury])) do
+    exerciseCmd forfeit BondForfeit_Claim with extraArgs = C.registryContext
+  _ <- submit (actAs f.treasury <> readAs (observers f)) do
+    exerciseCmd forfeit BondForfeit_Claim with extraArgs = C.registryContext
+  treasuryWallet <- walletOf f f.treasury
+  treasuryWallet === 1.0
+  -- YES stands: Alice's three contracts pay three units.
+  paid <- redeem f final a.alice opened.balance f.alicePosition
+  paid === 3.0
+
+test_overturn_refunds_the_bond_and_changes_the_payout : Script ()
+test_overturn_refunds_the_bond_and_changes_the_payout = script do
+  f <- setup
+  let a = (custody f).asset
+  before <- walletOf f a.bob
+  opened <- openDispute f a.bob f.bobBalance f.bobPosition
+  final <- rule f f.ruler opened.dispute (Overturn NoWins)
+  result <- loadFinal f final
+  finalOutcome result === NoWins
+  result.proposal.outcome === YesWins
+  after <- walletOf f a.bob
+  after - before === 1.0
+  forfeits <- query @BondForfeit f.treasury
+  assert (null forfeits)
+  paid <- redeem f final a.bob opened.balance f.bobPosition
+  paid === 3.0
+
+test_rule_invalid_refunds_and_pays_half : Script ()
+test_rule_invalid_refunds_and_pays_half = script do
+  f <- setup
+  let a = (custody f).asset
+  before <- walletOf f a.alice
+  opened <- openDispute f a.alice f.aliceBalance f.alicePosition
+  final <- rule f f.ruler opened.dispute RuleInvalid
+  result <- loadFinal f final
+  finalOutcome result === Invalid
+  after <- walletOf f a.alice
+  after - before === 1.0
+  paid <- redeem f final a.alice opened.balance f.alicePosition
+  paid === 1.5
+
+test_an_unruled_dispute_expires_invalid : Script ()
+test_an_unruled_dispute_expires_invalid = script do
+  f <- setup
+  let a = (custody f).asset
+  opened <- openDispute f a.alice f.aliceBalance f.alicePosition
+  disputed <- queryContractId a.operator opened.dispute
+  record <- case disputed of Some value -> pure value; None -> abort "Expected the dispute"
+  record.ruleBy === addRelTime record.openedAt (hours 24)
+  record.expiresAt === addRelTime record.ruleBy (hours 24)
+  -- During the extension admins can still rule; expiry must wait.
+  setTime (addRelTime record.expiresAt (seconds (-1)))
+  submitMustFail (actAs a.alice <> readAs (observers f)) do
+    exerciseCmd opened.dispute DisputedProposal_Expire with actor = a.alice
+  setTime record.expiresAt
+  -- After the extension nobody rules, and only a party to it expires it.
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do ruleCmd f f.ruler opened.dispute Uphold
+  submitMustFail (actAs f.ruler <> readAs (observers f)) do
+    exerciseCmd opened.dispute DisputedProposal_Expire with actor = f.ruler
+  final <- submit (actAs a.alice <> readAs (observers f)) do
+    exerciseCmd opened.dispute DisputedProposal_Expire with actor = a.alice
+  result <- loadFinal f final
+  finalOutcome result === Invalid
+  case result.dispute of
+    Some value -> do
+      value.ruledBy === None
+      value.ruling === None
+      value.bondRefunded === False
+    None -> abort "Expected a dispute record"
+  forfeits <- query @BondForfeit f.treasury
+  length forfeits === 1
+
+test_a_market_can_set_a_shorter_window : Script ()
+test_a_market_can_set_a_shorter_window = script do
+  f <- R.setup None None
+  settings <- submit f.operator do
+    createCmd DisputeSettings with
+      operator = f.operator; protocolName = "outcomia"; vault = f.outsider
+      publicWindowSeconds = 259200; factoryWindowSeconds = 432000; bondUnits = 1
+      rulingSeconds = 604800; extensionSeconds = 604800; treasury = f.operator
+      readers = [f.creator, f.fallback]
+  let setWindow window = exerciseCmd f.market Binary_SetDisputeWindow with
+        protocol = f.protocol; disputes = settings; windowSeconds = window
+  submitMustFail (actAs f.fallback <> readAs f.operator) do setWindow 1800
+  submitMustFail f.creator do setWindow 899
+  submitMustFail f.creator do setWindow 259201
+  market <- submit f.creator do setWindow 1800
+  value <- L.marketFor f.creator market
+  value.disputeWindowSeconds === Some 1800
+  setTime f.terms.closeAt
+  proposal <- submit f.creator do
+    exerciseCmd market Binary_ProposeResolution with
+      disputes = settings; protocol = f.protocol; outcome = YesWins; evidence = R.validEvidence
+  pending <- R.loadProposal f.creator proposal
+  pending.disputeWindowSeconds === 1800
+  pending.disputeEndsAt === addRelTime pending.proposedAt (seconds 1800)
+  -- A correction restarts the window as well as the review delay.
+  setTime (addRelTime f.terms.closeAt (seconds 100))
+  corrected <- submit (actAs f.creator <> readAs f.operator) do
+    exerciseCmd proposal ResolutionProposal_Correct with
+      resolver = f.creator; roles = toInterfaceContractId @Roles.ProtocolRoles f.protocol
+      replacementOutcome = NoWins; replacementEvidence = R.validEvidence with summary = "Corrected"
+  next <- R.loadProposal f.creator corrected
+  next.disputeWindowSeconds === 1800
+  next.disputeEndsAt === addRelTime next.proposedAt (seconds 1800)
+
+test_markets_without_their_own_window_use_the_settings : Script ()
+test_markets_without_their_own_window_use_the_settings = script do
+  f <- R.setup None None
+  setTime f.terms.closeAt
+  proposal <- R.primary f f.market YesWins
+  value <- R.loadProposal f.creator proposal
+  value.disputeWindowSeconds === 900
+  -- A forged window on a direct create is rejected.
+  forA_ [(value with disputeWindowSeconds = 899), (value with disputeEndsAt = value.proposedAt)] (\bad ->
+    submitMustFail [f.operator, f.creator] do createCmd bad)
+
+test_factory_markets_need_a_ruler_outside_the_factory : Script ()
+test_factory_markets_need_a_ruler_outside_the_factory = script do
+  f <- FT.setup
+  let a = FT.asset f
+  ruler <- allocatePartyByHint (PartyIdHint "FactoryRuler")
+  insider <- allocatePartyByHint (PartyIdHint "FactoryInsider")
+  protocol <- submit a.operator do
+    exerciseCmd a.protocol Protocol_SetAdmins with replacementAdmins = [a.operator, insider, ruler]
+  settings <- submit a.operator do
+    createCmd DisputeSettings with
+      operator = a.operator; protocolName = "outcomia"; vault = f.custody.vault
+      publicWindowSeconds = 900; factoryWindowSeconds = 3600; bondUnits = 1
+      rulingSeconds = 86400; extensionSeconds = 0; treasury = a.operator
+      readers = [a.alice, f.admin, f.secondAdmin, insider, ruler]
+  funded <- C.deposit f.custody f.custody.balance 5.0 [toInterfaceContractId @H.Holding a.input]
+  created <- FT.createAs f (FT.iface f.factory) f.admin (FT.standardTerms a)
+  let market = fromInterfaceContractId @BinaryMarket created.market
+      current = fromInterfaceContractId @OutcomiaMarketFactory created.factory
+  -- Factory markets keep the factory window.
+  submitMustFail (actAs f.admin <> readAs a.operator) do
+    exerciseCmd market Binary_SetDisputeWindow with protocol; disputes = settings; windowSeconds = 900
+  setTime (addRelTime a.now (hours 49))
+  proposal <- submit (actAs f.secondAdmin <> readAs a.operator) do
+    exerciseCmd market Binary_FactoryPropose with
+      actor = f.secondAdmin; roles = FT.factoryRoles current; disputes = settings
+      outcome = YesWins; evidence = R.validEvidence
+  pending <- R.loadProposal f.secondAdmin proposal
+  pending.disputeWindowSeconds === 3600
+  -- A third factory admin who neither created nor proposed the market.
+  withInsider <- submit a.operator do
+    exerciseCmd current OutcomiaFactory_SetAdmins with replacementAdmins = [f.admin, f.secondAdmin, insider]
+  -- Test-only lot: trusted signers create Alice's single YES contract.
+  lot <- submit [f.custody.vault, a.alice] do
+    createCmd PositionLot with key = pending.key; vault = f.custody.vault; owner = a.alice; yes = 1; no = 0
+  opened <- submit (actAs a.alice <> readAs [a.operator, a.issuer]) do
+    exerciseCmd proposal ResolutionProposal_Dispute with
+      disputer = a.alice; settings; holding = toInterfaceContractId @MarketHolding lot
+      balance = funded.balance; extraArgs = C.registryContext
+  let readersOf = [a.operator, a.issuer, f.custody.vault]
+      ruleWith admin scopeRoles = exerciseCmd opened.dispute DisputedProposal_Rule with
+        admin; roles = toInterfaceContractId @Roles.ProtocolRoles protocol; scopeRoles
+        ruling = RuleInvalid; extraArgs = C.registryContext
+  -- The factory's own admin cannot rule, even as a protocol admin.
+  submitMustFail (actAs insider <> readAs readersOf) do
+    ruleWith insider (Some (FT.factoryRoles withInsider))
+  -- Outside rulers must present the issuing factory's roles.
+  submitMustFail (actAs ruler <> readAs readersOf) do ruleWith ruler None
+  submitMustFail (actAs ruler <> readAs readersOf) do
+    ruleWith ruler (Some (toInterfaceContractId @Roles.ProtocolRoles protocol))
+  final <- submit (actAs ruler <> readAs readersOf) do
+    ruleWith ruler (Some (FT.factoryRoles withInsider))
+  found <- queryContractId a.operator final
+  result <- case found of Some value -> pure value; None -> abort "Expected the final resolution"
+  finalOutcome result === Invalid
+  case result.dispute of
+    Some record -> record.clubPenaltyDue === True
+    None -> abort "Expected a dispute record"
+  pure ()

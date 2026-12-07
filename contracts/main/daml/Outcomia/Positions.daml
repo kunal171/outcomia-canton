@@ -17,6 +17,7 @@ import Outcomia.Assets
 import Outcomia.Binary
 import Canton.MarketFactory qualified as MF
 import Outcomia.Custody
+import Outcomia.Holdings (HoldingView(..), MarketHolding)
 import Outcomia.Types
 import Outcomia.Validation (boundedText, termsErrors)
 
@@ -90,6 +91,11 @@ template PositionLot
     ensure vault /= key.operator && owner /= vault && key.marketId > 0 &&
       boundedText 64 key.protocolName && yes >= 0 && no >= 0 && (yes > 0 || no > 0)
 
+    interface instance MarketHolding for PositionLot where
+      view = HoldingView with
+        operator = key.operator; protocolName = key.protocolName; marketId = key.marketId
+        scope = key.scope; vault; owner; contracts = yes + no
+
 data SplitResult = SplitResult with
     reserve : ContractId MarketReserve
     balance : ContractId AssetBalance
@@ -145,7 +151,7 @@ template MarketReserve
         assertMsg "Reserve backing does not equal complete sets" (actual == intToDecimal completeSets)
         create SettledReserve with
           key; vault; creator; terms; createdAt; factory; assetDecimals; resolution
-          outcome = final.proposal.outcome
+          outcome = Resolution.finalOutcome final
           yesOutstanding = completeSets; noOutstanding = completeSets
           remainingCollateral = intToDecimal completeSets; cash
 

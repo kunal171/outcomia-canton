@@ -1,0 +1,96 @@
+-- | Dispute settings for one protocol lineage, and the holding check a
+-- disputer passes. Kept apart from the dispute choices so market modules can
+-- read the windows when a result is proposed without an import cycle.
+--
+-- Parity with Solana's `DisputeConfig` (outcomia `docs/clubs.md`, Disputes):
+-- markets cannot receive proposals until these settings exist.
+module Outcomia.DisputeSettings where
+
+import DA.List (unique)
+import Outcomia.Holdings (MarketHolding)
+import Outcomia.Types (MarketKey(..))
+import Outcomia.Validation (boundedText)
+
+-- | Shortest dispute window a market may set for itself: 15 minutes.
+minDisputeWindowSeconds : Int
+minDisputeWindowSeconds = 900
+
+-- | Longest dispute window or ruling period: 30 days.
+maxDisputeSeconds : Int
+maxDisputeSeconds = 2592000
+
+-- | The operator's dispute settings. Changes apply to later proposals and
+-- disputes; an open dispute keeps the bond, treasury and deadlines it opened
+-- with, and a proposal keeps its window.
+template DisputeSettings
+  with
+    operator : Party
+    protocolName : Text
+    vault : Party
+    -- | Window for markets created through the protocol root (3 days on Solana).
+    publicWindowSeconds : Int
+    -- | Window for markets issued by a factory, such as club markets (5 days).
+    factoryWindowSeconds : Int
+    -- | Bond in whole collateral units (1 on Solana).
+    bondUnits : Int
+    -- | Admins rule within this period after a dispute opens (7 days)...
+    rulingSeconds : Int
+    -- | ...or within one extension of the same length; then anyone can expire it.
+    extensionSeconds : Int
+    -- | Receives forfeited bonds.
+    treasury : Party
+    -- | Parties that see the settings without disclosure, such as admins.
+    readers : [Party]
+  where
+    signatory operator
+    observer readers
+    ensure validSettings this
+
+    -- | Inputs: replacement values. Result: the next settings revision.
+    choice DisputeSettings_Update : ContractId DisputeSettings
+      with
+        replacement : DisputeSettings
+      controller operator
+      do
+        assertMsg "Settings must keep the operator, protocol and vault"
+          (replacement.operator == operator && replacement.protocolName == protocolName &&
+           replacement.vault == vault)
+        create replacement
+
+validSettings : DisputeSettings -> Bool
+validSettings s = boundedText 64 s.protocolName && s.operator /= s.vault &&
+  s.treasury /= s.vault &&
+  minDisputeWindowSeconds <= s.publicWindowSeconds && s.publicWindowSeconds <= maxDisputeSeconds &&
+  minDisputeWindowSeconds <= s.factoryWindowSeconds && s.factoryWindowSeconds <= maxDisputeSeconds &&
+  s.bondUnits >= 1 && s.bondUnits <= 1000000 &&
+  0 < s.rulingSeconds && s.rulingSeconds <= maxDisputeSeconds &&
+  0 <= s.extensionSeconds && s.extensionSeconds <= maxDisputeSeconds &&
+  length s.readers <= 64 && unique s.readers
+
+-- | Inputs: live settings ID and the market's operator and protocol. Result:
+-- the settings, or an abort when they belong to another lineage.
+fetchSettings : ContractId DisputeSettings -> Party -> Text -> Update DisputeSettings
+fetchSettings cid operator protocolName = do
+  settings <- fetch cid
+  assertMsg "Dispute settings belong to another protocol"
+    (settings.operator == operator && settings.protocolName == protocolName)
+  pure settings
+
+-- | Inputs: settings, whether the market was issued by a factory, and the
+-- market's own window. Result: the window a new proposal gets.
+windowFor : DisputeSettings -> Bool -> Optional Int -> Int
+windowFor settings fromFactory own = case own of
+  Some seconds -> seconds
+  None -> if fromFactory then settings.factoryWindowSeconds else settings.publicWindowSeconds
+
+-- | Inputs: a lot ID, the market, its vault and the party. Errors: a lot
+-- not signed by the vault, for another market or owner, or empty.
+requireHolder : ContractId MarketHolding -> MarketKey -> Party -> Party -> Update ()
+requireHolder cid key vault party = do
+  lot <- fetch cid
+  let v = view lot
+  assertMsg "Holding is not signed by the vault" (vault `elem` signatory lot)
+  assertMsg "Only a holder of this market's contracts can dispute"
+    (v.operator == key.operator && v.protocolName == key.protocolName &&
+     v.marketId == key.marketId && v.scope == key.scope &&
+     v.vault == vault && v.owner == party && v.contracts > 0)
