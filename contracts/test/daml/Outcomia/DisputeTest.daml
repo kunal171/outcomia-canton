@@ -42,11 +42,24 @@ data Fixture = Fixture with
 custody : Fixture -> C.Fixture
 custody f = f.fees.ledger.orders.positions.custody
 
--- | A funded market (3 YES for Alice, 3 NO for Bob), a YES proposal by the
--- creator, a ruling admin and a treasury. The 2-hour window outlasts the
--- 1-hour review delay; rulings have one day plus a one-day extension.
-setup : Script Fixture
-setup = script do
+-- | A funded market with no result yet: 3 YES for Alice, 3 NO for Bob, a
+-- ruling admin and a treasury. The operator created the market.
+data Funded = Funded with
+    fees : Fee.Config
+    protocol : ContractId Protocol
+    settings : ContractId DisputeSettings
+    ruler : Party
+    treasury : Party
+    aliceBalance : ContractId AssetBalance
+    bobBalance : ContractId AssetBalance
+    alicePosition : ContractId PositionLot
+    bobPosition : ContractId PositionLot
+  deriving (Eq, Show)
+
+-- | The 2-hour window outlasts the 1-hour review delay; rulings have one day
+-- plus a one-day extension.
+funded : Script Funded
+funded = script do
   fees <- Fee.setup Good 0.01
   placed <- Fee.cross fees True 0.6 5 0.4 3
   matched <- S.match fees.ledger placed Yes
@@ -75,14 +88,25 @@ setup = script do
       publicWindowSeconds = 7200; factoryWindowSeconds = 7200; bondUnits = 1
       rulingSeconds = 86400; extensionSeconds = 86400; treasury
       readers = [c.asset.alice, c.asset.bob, ruler, treasury]
-  market <- L.marketFor c.asset.operator p.market
-  setTime market.terms.closeAt
-  proposal <- submit c.asset.operator do
-    exerciseCmd p.market Binary_ProposeResolution with
-      disputes = settings; protocol; outcome = YesWins; evidence = R.validEvidence
-  pure Fixture with
+  pure Funded with
     fees; protocol; settings; ruler; treasury; aliceBalance; bobBalance
-    alicePosition; bobPosition; proposal
+    alicePosition; bobPosition
+
+-- | The funded market with a YES proposal by the creator.
+setup : Script Fixture
+setup = script do
+  u <- funded
+  let p = u.fees.ledger.orders.positions
+  let operator = p.custody.asset.operator
+  market <- L.marketFor operator p.market
+  setTime market.terms.closeAt
+  proposal <- submit operator do
+    exerciseCmd p.market Binary_ProposeResolution with
+      disputes = u.settings; protocol = u.protocol; outcome = YesWins; evidence = R.validEvidence
+  pure Fixture with
+    fees = u.fees; protocol = u.protocol; settings = u.settings; ruler = u.ruler
+    treasury = u.treasury; aliceBalance = u.aliceBalance; bobBalance = u.bobBalance
+    alicePosition = u.alicePosition; bobPosition = u.bobPosition; proposal
 
 openAs : Fixture -> Party -> ContractId AssetBalance -> ContractId PositionLot -> Commands DisputeOpened
 openAs f disputer balance lot = exerciseCmd f.proposal ResolutionProposal_Dispute with
