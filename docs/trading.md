@@ -92,8 +92,8 @@ failed buyer refund. Receipts are audit records, not collateral.
   restart the rounding. Buys reserve the future cumulative fee, not a fresh
   estimate. A tiny sell can lose its whole proceeds to the fee; settlement then
   skips the zero transfer.
-- **Rounding on Solana:** each fill's fee rounds up instead, so the two chains can
-  differ by one asset unit per order. Fee quotes, per-book order IDs and the club
+- **Rounding on Solana:** each fill's fee rounds up instead, so Solana can charge
+  up to one asset unit more per fill. Fee quotes, per-book order IDs and the club
   share (rounded down) match.
 - **Fee pool:** earned fees go into one backed holding per book (`OrderBook.fees`),
   in the same transaction as the fill. `OrderBook_WithdrawFees` pays only the
