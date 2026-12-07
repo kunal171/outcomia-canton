@@ -52,8 +52,9 @@ setup mode outcome = script do
     _ -> abort "Expected Bob's NO lot"
   market <- L.marketFor c.asset.operator p.market
   setTime market.terms.closeAt
+  disputes <- R.fundedDisputes c
   proposal <- submit c.asset.operator do
-    exerciseCmd p.market Binary_ProposeResolution with protocol = fees.policy; outcome; evidence = R.validEvidence
+    exerciseCmd p.market Binary_ProposeResolution with disputes; protocol = fees.policy; outcome; evidence = R.validEvidence
   pending <- R.loadProposal c.asset.operator proposal
   setTime pending.finalizableAt
   final <- submit c.asset.operator do exerciseCmd proposal ResolutionProposal_Finalize
@@ -180,8 +181,9 @@ testWrongFinalBindingAndPrematureResultReject = script do
   let c = p.custody
   market <- L.marketFor c.asset.operator p.market
   setTime market.terms.closeAt
+  disputes <- R.fundedDisputes c
   pending <- submit c.asset.operator do
-    exerciseCmd p.market Binary_ProposeResolution with protocol = fees.policy; outcome = YesWins; evidence = R.validEvidence
+    exerciseCmd p.market Binary_ProposeResolution with disputes; protocol = fees.policy; outcome = YesWins; evidence = R.validEvidence
   submitMustFail (actAs c.asset.operator <> readAs [c.vault, c.asset.issuer]) do
     exerciseCmd fees.ledger.reserve MarketReserve_BindResolution with resolution = coerceContractId pending
   proposal <- R.loadProposal c.asset.operator pending
@@ -217,8 +219,9 @@ testCancelledSellEscrowCanClaimAfterBinding = script do
   let c = p.custody
   market <- L.marketFor c.asset.operator p.market
   setTime market.terms.closeAt
+  disputes <- R.fundedDisputes c
   proposal <- submit c.asset.operator do
-    exerciseCmd p.market Binary_ProposeResolution with protocol = fees.policy; outcome = YesWins; evidence = R.validEvidence
+    exerciseCmd p.market Binary_ProposeResolution with disputes; protocol = fees.policy; outcome = YesWins; evidence = R.validEvidence
   pending <- R.loadProposal c.asset.operator proposal
   setTime pending.finalizableAt
   final <- submit c.asset.operator do exerciseCmd proposal ResolutionProposal_Finalize

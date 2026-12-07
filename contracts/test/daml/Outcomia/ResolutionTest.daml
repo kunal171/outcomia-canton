@@ -8,6 +8,8 @@ import DA.Foldable (forA_)
 import DA.Time (addRelTime, seconds)
 import Outcomia.Binary
 import Outcomia.CustodyTest qualified as C
+import Outcomia.DisputeSettings (DisputeSettings)
+import Outcomia.Fixtures (disputeSettings)
 import Outcomia.FeeCollectionTest qualified as Fee
 import Outcomia.LifecycleTest qualified as L
 import Outcomia.OrdersTest qualified as O
@@ -25,6 +27,7 @@ data Fixture = Fixture with
     market : ContractId BinaryMarket
     terms : BinaryTerms
     createdAt : Time
+    disputes : ContractId DisputeSettings
   deriving (Eq, Show)
 
 -- | Inputs: optional earliest offset and fallback (availability, deadline)
@@ -42,7 +45,12 @@ setup earliest window = script do
         fallback = fmap (\(available, deadline) -> FallbackPolicy fallback (at available) (fmap at deadline)) window
   (protocol, draft) <- submit creator do exerciseCmd enabled Protocol_CreateBinary with creator; terms
   market <- submit creator do exerciseCmd draft Binary_Open with protocol
-  pure Fixture with operator; creator; fallback; outsider; protocol; market; terms; createdAt
+  disputes <- disputeSettings operator outsider operator [creator, fallback, outsider]
+  pure Fixture with operator; creator; fallback; outsider; protocol; market; terms; createdAt; disputes
+
+-- | Dispute settings for a funded fixture's operator and vault.
+fundedDisputes : C.Fixture -> Script (ContractId DisputeSettings)
+fundedDisputes c = disputeSettings c.asset.operator c.vault c.asset.issuer []
 
 validEvidence : ResolutionEvidence
 validEvidence = ResolutionEvidence with
@@ -52,12 +60,12 @@ validEvidence = ResolutionEvidence with
 
 primary : Fixture -> ContractId BinaryMarket -> ResolutionOutcome -> Script (ContractId ResolutionProposal)
 primary f market outcome = submit f.creator do
-  exerciseCmd market Binary_ProposeResolution with protocol = f.protocol; outcome; evidence = validEvidence
+  exerciseCmd market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome; evidence = validEvidence
 
 fallbackProposal : Fixture -> Script (ContractId ResolutionProposal)
 fallbackProposal f = submit f.fallback do
   exerciseCmd f.market Binary_ProposeFallback with
-    resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
+    disputes = f.disputes; resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
 
 loadProposal : Party -> ContractId ResolutionProposal -> Script ResolutionProposal
 loadProposal actor cid = do
@@ -69,7 +77,7 @@ testPrimaryExactCutoffAndDuplicatePrevention = script do
   f <- setup None None
   setTime (addRelTime f.terms.closeAt (seconds (-1)))
   submitMustFail f.creator do
-    exerciseCmd f.market Binary_ProposeResolution with protocol = f.protocol; outcome = YesWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = YesWins; evidence = validEvidence
   setTime f.terms.closeAt
   cid <- primary f f.market YesWins
   value <- loadProposal f.creator cid
@@ -80,7 +88,7 @@ testPrimaryExactCutoffAndDuplicatePrevention = script do
   old <- queryContractId f.creator f.market
   assert (old == None)
   submitMustFail f.creator do
-    exerciseCmd f.market Binary_ProposeResolution with protocol = f.protocol; outcome = NoWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
   submitMustFail f.creator do archiveCmd cid
   submitMustFail f.creator do createCmd value
 
@@ -90,10 +98,10 @@ testEarlyClosureCannotAccelerateOptionalEarliest = script do
   closed <- submit f.creator do
     exerciseCmd f.market Binary_Close with protocol = f.protocol; reason = "Stop trading early"
   submitMustFail f.creator do
-    exerciseCmd closed Binary_ProposeResolution with protocol = f.protocol; outcome = Invalid; evidence = validEvidence
+    exerciseCmd closed Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = Invalid; evidence = validEvidence
   setTime f.terms.closeAt
   submitMustFail f.creator do
-    exerciseCmd closed Binary_ProposeResolution with protocol = f.protocol; outcome = Invalid; evidence = validEvidence
+    exerciseCmd closed Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = Invalid; evidence = validEvidence
   setTime (addRelTime f.terms.closeAt (seconds 10))
   cid <- primary f closed Invalid
   value <- loadProposal f.creator cid
@@ -106,16 +114,16 @@ testNeverOpenedAndCancelledDraftCannotPropose = script do
     exerciseCmd f.protocol Protocol_CreateBinary with creator = f.creator; terms = f.terms
   setTime f.terms.closeAt
   submitMustFail f.creator do
-    exerciseCmd draft Binary_ProposeResolution with protocol; outcome = YesWins; evidence = validEvidence
+    exerciseCmd draft Binary_ProposeResolution with disputes = f.disputes; protocol; outcome = YesWins; evidence = validEvidence
   cancelled <- submit f.creator do exerciseCmd draft Binary_CancelDraft
   submitMustFail f.creator do
-    exerciseCmd cancelled Binary_ProposeResolution with protocol; outcome = YesWins; evidence = validEvidence
+    exerciseCmd cancelled Binary_ProposeResolution with disputes = f.disputes; protocol; outcome = YesWins; evidence = validEvidence
   snapshot <- L.marketFor f.creator cancelled
   -- Even trusted signers changing a text reason cannot manufacture opening
   -- history. The legitimate cancelled revision remains active throughout.
   renamed <- submit [f.operator, f.creator] do createCmd (snapshot with closeReason = Some "Administrative stop")
   submitMustFail f.creator do
-    exerciseCmd renamed Binary_ProposeResolution with protocol; outcome = YesWins; evidence = validEvidence
+    exerciseCmd renamed Binary_ProposeResolution with disputes = f.disputes; protocol; outcome = YesWins; evidence = validEvidence
 
 testPrimaryAuthorizationAndAdminRevocation : Script ()
 testPrimaryAuthorizationAndAdminRevocation = script do
@@ -123,11 +131,11 @@ testPrimaryAuthorizationAndAdminRevocation = script do
   setTime f.terms.closeAt
   forA_ [f.operator, f.fallback, f.outsider] (\caller ->
     submitMustFail (actAs caller <> readAs [f.operator, f.creator]) do
-      exerciseCmd f.market Binary_ProposeResolution with protocol = f.protocol; outcome = YesWins; evidence = validEvidence)
+      exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = YesWins; evidence = validEvidence)
   revoked <- submit f.operator do
     exerciseCmd f.protocol Protocol_SetAdmins with replacementAdmins = [f.operator, f.fallback]
   submitMustFail (actAs f.creator <> readAs f.operator) do
-    exerciseCmd f.market Binary_ProposeResolution with protocol = revoked; outcome = YesWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = revoked; outcome = YesWins; evidence = validEvidence
   next <- submit f.operator do
     exerciseCmd revoked Protocol_SetAdmins with replacementAdmins = [f.operator, f.creator, f.fallback]
   _ <- primary (f with protocol = next) f.market YesWins
@@ -142,7 +150,7 @@ testForeignProtocolCannotAuthorizeResolution = script do
     createCmd Protocol with operator = f.outsider; protocolName = "outcomia"; admins = [f.outsider, f.creator]; nextMarketId = 1; takerFeeBps = 0; feeRevision = 0
   setTime f.terms.closeAt
   forA_ [wrongName, wrongOperator] (\protocol -> submitMustFail f.creator do
-    exerciseCmd f.market Binary_ProposeResolution with protocol; outcome = YesWins; evidence = validEvidence)
+    exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol; outcome = YesWins; evidence = validEvidence)
   _ <- L.marketFor f.creator f.market
   pure ()
 
@@ -153,7 +161,7 @@ testBadEvidenceRollsBackMarketConsumption = script do
   forA_ [(validEvidence with summary = " "), (validEvidence with documentUri = "ftp://records"),
          (validEvidence with documentUri = "https://"), (validEvidence with documentSha256 = "BAD")] (\evidence ->
     submitMustFail f.creator do
-      exerciseCmd f.market Binary_ProposeResolution with protocol = f.protocol; outcome = YesWins; evidence)
+      exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = YesWins; evidence)
   proposals <- query @ResolutionProposal f.creator
   assert (null proposals)
   _ <- L.marketFor f.creator f.market
@@ -168,13 +176,13 @@ testFallbackExactHandoverAndResolverBinding = script do
   _ <- L.marketFor f.fallback f.market
   setTime (addRelTime f.terms.closeAt (seconds 9))
   submitMustFail f.fallback do
-    exerciseCmd f.market Binary_ProposeFallback with resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeFallback with disputes = f.disputes; resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
   setTime (addRelTime f.terms.closeAt (seconds 10))
   submitMustFail f.creator do
-    exerciseCmd f.market Binary_ProposeResolution with protocol = f.protocol; outcome = YesWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = YesWins; evidence = validEvidence
   forA_ [f.operator, f.creator, f.outsider] (\caller ->
     submitMustFail (actAs caller <> readAs f.operator) do
-      exerciseCmd f.market Binary_ProposeFallback with resolver = caller; protocol = f.protocol; outcome = NoWins; evidence = validEvidence)
+      exerciseCmd f.market Binary_ProposeFallback with disputes = f.disputes; resolver = caller; protocol = f.protocol; outcome = NoWins; evidence = validEvidence)
   cid <- fallbackProposal f
   value <- loadProposal f.fallback cid
   assert (value.proposedBy == f.fallback && value.proposedAt == addRelTime f.terms.closeAt (seconds 10))
@@ -184,9 +192,9 @@ testFallbackDeadlineIsExclusive = script do
   f <- setup None (Some (10, Some 20))
   setTime (addRelTime f.terms.closeAt (seconds 20))
   submitMustFail f.fallback do
-    exerciseCmd f.market Binary_ProposeFallback with resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeFallback with disputes = f.disputes; resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
   submitMustFail f.creator do
-    exerciseCmd f.market Binary_ProposeResolution with protocol = f.protocol; outcome = YesWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeResolution with disputes = f.disputes; protocol = f.protocol; outcome = YesWins; evidence = validEvidence
   _ <- L.marketFor f.creator f.market
   pure ()
 
@@ -205,7 +213,7 @@ testFallbackRequiresCurrentAdminStatus = script do
     exerciseCmd f.protocol Protocol_SetAdmins with replacementAdmins = [f.operator, f.creator]
   setTime f.terms.closeAt
   submitMustFail (actAs f.fallback <> readAs f.operator) do
-    exerciseCmd f.market Binary_ProposeFallback with resolver = f.fallback; protocol = revoked; outcome = NoWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeFallback with disputes = f.disputes; resolver = f.fallback; protocol = revoked; outcome = NoWins; evidence = validEvidence
   enabled <- submit f.operator do
     exerciseCmd revoked Protocol_SetAdmins with replacementAdmins = [f.operator, f.creator, f.fallback]
   _ <- fallbackProposal (f with protocol = enabled)
@@ -231,8 +239,9 @@ testFundedOrderCanCancelAfterMarketBecomesProposal = script do
   let c = p.custody
   market <- L.marketFor c.asset.operator p.market
   setTime market.terms.closeAt
+  disputes <- fundedDisputes c
   proposal <- submit c.asset.operator do
-    exerciseCmd p.market Binary_ProposeResolution with protocol = f.policy; outcome = YesWins; evidence = validEvidence
+    exerciseCmd p.market Binary_ProposeResolution with disputes; protocol = f.policy; outcome = YesWins; evidence = validEvidence
   S.assertConserved f.ledger placed.book
   cancelled <- O.cancel f.ledger.orders placed.book placed.buy (Some placed.buyerBalance)
   returned <- O.requireReleasedBalance cancelled
@@ -246,6 +255,6 @@ testUnconfiguredFallbackCannotClaimAuthority = script do
   f <- setup None None
   setTime (addRelTime f.terms.closeAt (seconds 1000000))
   submitMustFail (actAs f.fallback <> readAs f.operator) do
-    exerciseCmd f.market Binary_ProposeFallback with resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
+    exerciseCmd f.market Binary_ProposeFallback with disputes = f.disputes; resolver = f.fallback; protocol = f.protocol; outcome = NoWins; evidence = validEvidence
   _ <- primary f f.market YesWins
   pure ()

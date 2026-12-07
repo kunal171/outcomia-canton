@@ -194,7 +194,7 @@ testRevisionExhaustionAndForgedFinalTimeReject = script do
       resolver = f.creator; roles = toInterfaceContractId @Roles.ProtocolRoles f.protocol
       replacementOutcome = NoWins; replacementEvidence = correctedEvidence
   submitMustFail [f.operator, f.creator] do
-    createCmd FinalResolution with proposal = value; finalizedAt = value.proposedAt
+    createCmd FinalResolution with proposal = value; finalizedAt = value.proposedAt; dispute = None
   finals <- query @FinalResolution f.creator
   assert (null finals)
 
@@ -228,8 +228,9 @@ testFinalizationPreservesBackingAndOwnerCancellation = script do
   holdingsBefore <- query @TestHolding c.asset.issuer
   market <- L.marketFor c.asset.operator p.market
   setTime market.terms.closeAt
+  disputes <- R.fundedDisputes c
   proposal <- submit c.asset.operator do
-    exerciseCmd p.market Binary_ProposeResolution with protocol = f.policy; outcome = YesWins; evidence = R.validEvidence
+    exerciseCmd p.market Binary_ProposeResolution with disputes; protocol = f.policy; outcome = YesWins; evidence = R.validEvidence
   value <- R.loadProposal c.asset.operator proposal
   setTime value.finalizableAt
   final <- submit c.asset.operator do exerciseCmd proposal ResolutionProposal_Finalize

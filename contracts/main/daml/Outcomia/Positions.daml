@@ -151,7 +151,7 @@ template MarketReserve
         assertMsg "Reserve backing does not equal complete sets" (actual == intToDecimal completeSets)
         create SettledReserve with
           key; vault; creator; terms; createdAt; factory; assetDecimals; resolution
-          outcome = final.proposal.outcome
+          outcome = Resolution.finalOutcome final
           yesOutstanding = completeSets; noOutstanding = completeSets
           remainingCollateral = intToDecimal completeSets; cash
 
