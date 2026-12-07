@@ -11,6 +11,7 @@ there is no separate Canton frontend.
 - the market factory standard, clubs (membership, roles, rules, listings, club
   fee share) and invite-only markets;
 - multi-outcome markets (2–8 outcomes) with full-set matching;
+- GameDay live markets: pause, reopen and settle during a match;
 - on-ledger profile claims that link a Canton party to an Outcomia profile.
 
 **Not done:** public-network deployment and a live wallet smoke test. Canton
@@ -25,6 +26,7 @@ trading stays disabled in the app until both are verified.
 | [Resolution](docs/resolution.md) | Proposals, corrections, finalization and redemption |
 | [Clubs](docs/clubs.md) | Market factory standard, clubs, eligibility, rules and listings |
 | [Multi-outcome markets](docs/multi-outcome-markets.md) | 2–8 outcomes, full-set matching, limits |
+| [GameDay live](docs/gameday-live.md) | Live operators, pausing, live settling and corrections |
 | [Wallets](docs/wallets.md) | Loop and Console through CIP-0103 |
 | [Development](docs/development.md) | Build, tests, dependencies and the DPM path workaround |
 
