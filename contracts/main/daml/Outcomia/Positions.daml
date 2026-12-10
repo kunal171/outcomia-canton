@@ -475,6 +475,7 @@ template Challenge
         yesLot <- create PositionLot with key; vault; owner = yesOwner; yes = quantity; no = 0
         noLot <- create PositionLot with key; vault; owner = noOwner; yes = 0; no = quantity
         let (mine, theirs) = if outcome == Yes then (yesLot, noLot) else (noLot, yesLot)
+        writeChallengeResult this self Accepted now
         pure ChallengeAccepted with
           reserve = next; balance = paid.balance
           challengerPosition = mine; inviteePosition = theirs
@@ -490,7 +491,10 @@ template Challenge
         extraArgs : ExtraArgs
       controller challenger
       do
-        refundChallenge this balance extraArgs
+        refunded <- refundChallenge this balance extraArgs
+        now <- getTime
+        writeChallengeResult this self Withdrawn now
+        pure refunded
 
     -- | Solana's `cancel_challenge` by anyone once trading stops; on Canton
     -- the operator, who sees every challenge and account. Inputs: the
@@ -510,7 +514,46 @@ template Challenge
         case stopped of
           None -> assertMsg "The market trades until its close time" (now >= closeAt)
           Some record -> requireStopped key record
-        refundChallenge this balance extraArgs
+        refunded <- refundChallenge this balance extraArgs
+        writeChallengeResult this self Expired now
+        pure refunded
+
+-- | The actual terminal choice, recorded with the position creation or the refund.
+data ChallengeDisposition = Accepted | Withdrawn | Expired
+  deriving (Eq, Show)
+
+-- | Private receipt for a consumed challenge. The parties can verify the terms
+-- and ending without retaining the escrow holding or transfer factory ID.
+template ChallengeResult
+  with
+    challengeId : ContractId Challenge
+    key : MarketKey
+    vault : Party
+    challenger : Party
+    invitee : Party
+    outcome : Outcome
+    price : Decimal
+    quantity : Int
+    stake : Decimal
+    createdAt : Time
+    closedAt : Time
+    disposition : ChallengeDisposition
+  where
+    signatory key.operator, vault, challenger
+    observer invitee
+    ensure challenger /= invitee && challenger /= vault && invitee /= vault &&
+      key.operator /= vault && key.marketId > 0 && boundedText 64 key.protocolName &&
+      price > 0.0 && price < 1.0 && quantity > 0 &&
+      stake == price * intToDecimal quantity && closedAt >= createdAt
+
+-- | Preserve exact terms and visibility. A failed payout rolls back the receipt.
+writeChallengeResult : Challenge -> ContractId Challenge -> ChallengeDisposition -> Time -> Update ()
+writeChallengeResult c challengeId disposition closedAt = do
+  _ <- create ChallengeResult with
+    challengeId; key = c.key; vault = c.vault; challenger = c.challenger
+    invitee = c.invitee; outcome = c.outcome; price = c.price; quantity = c.quantity
+    stake = c.stake; createdAt = c.createdAt; closedAt; disposition
+  pure ()
 
 data ChallengeCreated = ChallengeCreated with
     challenge : ContractId Challenge

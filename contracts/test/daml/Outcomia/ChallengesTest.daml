@@ -165,6 +165,21 @@ holdingAmount f cid = do
   holdings <- query @TestHolding (issuerOf f)
   pure (sum [h.amount | (id, h) <- holdings, toInterfaceContractId @H.Holding id == cid])
 
+-- | Both participants see the same receipt. An unrelated party cannot query
+-- it, even when they can see the public market.
+assertResult : Fixture -> ContractId Challenge -> ChallengeDisposition -> Script ()
+assertResult f challengeId disposition = do
+  results <- query @ChallengeResult (aliceOf f)
+  let matching = [(cid, r) | (cid, r) <- results, r.challengeId == challengeId]
+  [(receipt, record)] <- pure matching
+  let c = offer f
+  (record.challenger, record.invitee) === (aliceOf f, bobOf f)
+  (record.disposition, record.outcome) === (disposition, c.outcome)
+  (record.quantity, record.price, record.stake) === (3, 0.6, 1.8)
+  assert (record.closedAt >= record.createdAt)
+  queryContractId (bobOf f) receipt >>= (=== Some record)
+  queryContractId (issuerOf f) receipt >>= (=== None)
+
 closeTime : Fixture -> Time
 closeTime f = (termsFor (issuerOf f) f.p.custody.asset.now).closeAt
 
@@ -339,6 +354,7 @@ test_accepting_mints_one_pair_for_each_side = script do
   gone <- queryContractId (vaultOf f) created.challenge
   gone === None
   failsAs f (bobOf f) (acceptWith created.challenge f.p.market accepted.reserve accepted.balance)
+  assertResult f created.challenge Accepted
   assertConserved f 10.0
 
 test_a_no_challenge_gives_the_invitee_yes : Script ()
@@ -437,6 +453,7 @@ test_the_challenger_cancels_at_any_time = script do
   -- Cancelled is final: no accept and no second refund.
   failsAs f (bobOf f) (acceptFor f created.challenge)
   failsAs f (aliceOf f) (cancelWith created.challenge refunded)
+  assertResult f created.challenge Withdrawn
   assertConserved f 12.0
 
 test_cancelling_works_after_the_market_resolved : Script ()
@@ -476,6 +493,8 @@ test_the_operator_expires_once_trading_stops = script do
   done <- as f (operatorOf f) (expireWith second.challenge refunded None)
   account <- loadAccount f done
   account.available === 5.0
+  assertResult f first.challenge Expired
+  assertResult f second.challenge Expired
   assertConserved f 12.0
 
 test_a_live_stop_or_result_before_the_close_time_expires : Script ()

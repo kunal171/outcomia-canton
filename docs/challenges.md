@@ -88,3 +88,11 @@ the stake.
 - **Markets:** protocol-root public markets only, as for GameDay live markets.
   Factory markets, including clubs, are excluded, like Solana's club books.
 - **Rent:** no account rent to return.
+
+## Challenge history
+
+Accept, cancel and expire write a private `ChallengeResult` in the same transaction
+as the positions or refund. The receipt references the consumed challenge, records
+the exact stake and carries one disposition: `Accepted`, `Withdrawn` or `Expired`.
+The challenger, invitee, operator and vault keep the same visibility as the offer.
+A closure made before this package has no receipt.
